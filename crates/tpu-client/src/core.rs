@@ -1993,7 +1993,7 @@ where
 
                 let abort_handle = self.connecting_tasks.spawn(fut);
 
-                tracing::info!(
+                tracing::debug!(
                     "Spawning connection for remote peer: {remote_peer_identity}, attempt: {attempt}, source: {debug_source:?}",
                 );
                 let old = self
