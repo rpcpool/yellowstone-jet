@@ -1,5 +1,5 @@
-//! A single-threaded HTTP/1.1 server on `mio`, over plain TCP or TLS (`rustls`), that runs in
-//! memory its caller provides.
+//! A single-threaded HTTP/1.1 server on `mio`, over plain TCP, that runs in memory its caller
+//! provides.
 //!
 //! One thread runs an event loop that accepts clients, parses requests and calls your
 //! [`Handler`]. The crate says how much memory a server needs and lays its state out inside
@@ -55,8 +55,7 @@
 //! |---|---|
 //! | Size the memory | [`ServerLayout::footprint`], aligned to [`ServerLayout::ALIGN`] |
 //! | Lay the server out in a region | [`ServerMemory::format`]`(region, &layout)` |
-//! | Serve plain TCP | [`Server::new`]`(listener, `[`Config::default`]`(), memory, handler)` |
-//! | Serve TLS | the same, with [`Config::tls`] set to a `rustls::ServerConfig` |
+//! | Serve | [`Server::new`]`(listener, `[`Config::default`]`(), memory, handler)` |
 //! | Write a handler as a closure | [`handler_fn`]`(\|request, response\| response.send(200, body))` |
 //! | Learn the port after binding port 0 | `listener.local_addr()`, before [`Server::new`] |
 //! | Stop from another thread | [`Server::shutdown_handle`], then [`ShutdownHandle::shutdown`] |
@@ -86,9 +85,6 @@
 //!   client still sending a large body may see a reset before it reads the response.
 //! - **Timeouts do not stretch.** [`Config::request_timeout`] counts from a request's first
 //!   byte to the last byte of its response; slow progress does not extend it.
-//! - **TLS allocates inside `rustls`,** for each session; plain TCP does not allocate. TLS
-//!   also needs a crypto provider: build the `rustls::ServerConfig` with the one your program
-//!   uses.
 
 mod carve;
 mod config;
@@ -100,7 +96,6 @@ mod memory;
 mod request;
 mod response;
 mod server;
-mod transport;
 
 pub use {
     config::Config,

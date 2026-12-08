@@ -1,14 +1,16 @@
-//! Moves a connection's bytes between its [`Transport`] and the sans-IO [`Connection`].
+//! Moves a connection's bytes between its socket and the sans-IO [`Connection`].
 
 use {
     crate::{
         config::Config,
-        connection::{Action, Buffers, Connection, TransportState},
+        connection::{Action, Buffers, Connection},
         handler::Handler,
-        transport::Transport,
     },
     mio::net::TcpStream,
-    std::{io, time::Instant},
+    std::{
+        io::{self, Read, Write},
+        time::Instant,
+    },
 };
 
 /// What the server does with a connection after [`Session::drive`].
@@ -47,20 +49,20 @@ impl<'a> ConnectionSlot<'a> {
     }
 }
 
-/// An accepted client: its byte stream and its HTTP state.
+/// An accepted client: its socket and its HTTP state.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// let mut session = Session::new(Transport::plain(socket), now, &config);
+/// let mut session = Session::new(socket, now, &config);
 /// match session.drive(&mut slot.buffers, &mut handler, &config, now) {
 ///     Drive::Waiting => {}
 ///     Drive::Yielded => memory.push_ready(slot_index),
-///     Drive::Close => session.close(),
+///     Drive::Close => drop(session),
 /// }
 /// ```
 pub(crate) struct Session {
-    transport: Transport,
+    socket: TcpStream,
     connection: Connection,
 }
 
@@ -69,24 +71,23 @@ impl Session {
     ///
     /// # Arguments
     ///
-    /// * `transport` - The client's stream.
+    /// * `socket` - The accepted, non-blocking socket.
     /// * `now` - The current time.
     /// * `config` - Supplies the timeouts.
     ///
     /// # Returns
     ///
     /// A session waiting for its first request.
-    pub(crate) fn new(transport: Transport, now: Instant, config: &Config) -> Self {
-        let connection = Connection::new(now, config, transport_state(&transport));
+    pub(crate) fn new(socket: TcpStream, now: Instant, config: &Config) -> Self {
         Self {
-            transport,
-            connection,
+            socket,
+            connection: Connection::new(now, config),
         }
     }
 
     /// The socket, for registering with the poller.
     pub(crate) const fn socket_mut(&mut self) -> &mut TcpStream {
-        self.transport.socket_mut()
+        &mut self.socket
     }
 
     /// Whether the connection has outlived its timeout.
@@ -100,11 +101,6 @@ impl Session {
     /// `true` once its deadline has passed.
     pub(crate) fn is_expired(&self, now: Instant) -> bool {
         self.connection.is_expired(now)
-    }
-
-    /// Closes the stream politely; call once, after the socket is deregistered.
-    pub(crate) fn close(mut self) {
-        self.transport.close();
     }
 
     /// Gives the connection one turn: does the I/O its actions ask for until the socket would
@@ -128,12 +124,13 @@ impl Session {
         config: &Config,
         now: Instant,
     ) -> Drive {
-        let transport = &mut self.transport;
+        let socket = &mut self.socket;
         let mut turn = self.connection.turn(config);
         let outcome = loop {
             match turn.next_action(buffers, handler) {
-                Action::Send(bytes) => match transport.write(bytes) {
-                    // `Transport::write` takes at least one byte or reports "would block".
+                Action::Send(bytes) => match socket.write(bytes) {
+                    // A non-blocking socket takes at least one byte of a non-empty buffer or
+                    // reports "would block"; 0 means it can take no more, ever.
                     Ok(0) => break Drive::Close,
                     Ok(written) => turn.on_sent(written),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -142,51 +139,20 @@ impl Session {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break Drive::Close,
                 },
-                Action::Receive(space) => {
-                    // Over TLS, bytes accepted earlier (a handshake flight, the end of a
-                    // response) leave before more is read, so a client that stops reading
-                    // stops being served.
-                    if transport.flush().is_err() {
-                        break Drive::Close;
-                    }
-                    if transport.has_unsent_bytes() {
+                Action::Receive(space) => match socket.read(space) {
+                    Ok(0) => turn.on_peer_finished(),
+                    Ok(read) => turn.on_received(read),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         break Drive::Waiting;
                     }
-                    match transport.read(space) {
-                        Ok(0) => turn.on_peer_finished(),
-                        Ok(read) => turn.on_received(read),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            break Drive::Waiting;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break Drive::Close,
-                    }
-                }
-                Action::Yield => break Drive::Yielded,
-                // Over TLS, the last response may still be in the session: let it leave first.
-                Action::Close => match transport.flush() {
-                    Ok(()) if transport.has_unsent_bytes() => break Drive::Waiting,
-                    _ => break Drive::Close,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break Drive::Close,
                 },
+                Action::Yield => break Drive::Yielded,
+                Action::Close => break Drive::Close,
             }
         };
-        turn.finish(now, transport_state(transport));
+        turn.finish(now);
         outcome
-    }
-}
-
-/// What `transport` is doing, for the connection's deadline.
-///
-/// # Arguments
-///
-/// * `transport` - The client's stream.
-///
-/// # Returns
-///
-/// Whether it holds unsent bytes and whether its TLS handshake is running.
-fn transport_state(transport: &Transport) -> TransportState {
-    TransportState {
-        has_unsent_bytes: transport.has_unsent_bytes(),
-        is_handshaking: transport.is_handshaking(),
     }
 }

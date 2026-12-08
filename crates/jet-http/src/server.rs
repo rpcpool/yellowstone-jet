@@ -7,7 +7,6 @@ use {
         error::ServerError,
         handler::Handler,
         memory::ServerMemory,
-        transport::Transport,
     },
     mio::{Events, Interest, Poll, Token, Waker, net::TcpListener},
     std::{
@@ -34,7 +33,7 @@ const EVENT_CAPACITY: usize = 256;
 /// on the next pass.
 const ACCEPT_BUDGET: usize = 64;
 
-/// A single-threaded HTTP/1.1 server over TCP or TLS, running in memory the caller formatted.
+/// A single-threaded HTTP/1.1 server over plain TCP, running in memory the caller formatted.
 ///
 /// [`Server::new`] takes a listening socket the caller bound; [`Server::run`] serves until a
 /// [`ShutdownHandle`] stops it. Everything runs on the thread that calls `run`, including the
@@ -106,7 +105,7 @@ impl<'a, H: Handler> Server<'a, H> {
     ///
     /// * `listener` - A bound, listening socket. It is switched to non-blocking mode here, so
     ///   it may be given in either mode.
-    /// * `config` - Limits, timeouts, the per-connection budget and optional TLS.
+    /// * `config` - Limits, timeouts and the per-connection budget.
     /// * `memory` - Formatted by [`ServerMemory::format`]; sets how many connections and how
     ///   much buffer each has.
     /// * `handler` - Answers every request.
@@ -248,8 +247,8 @@ impl<'a, H: Handler> Server<'a, H> {
         }
     }
 
-    /// Puts an accepted client in a free slot, or closes it when every slot is taken or setup
-    /// fails.
+    /// Puts an accepted client in a free slot, or closes it when every slot is taken or it
+    /// cannot be registered.
     ///
     /// # Arguments
     ///
@@ -262,18 +261,7 @@ impl<'a, H: Handler> Server<'a, H> {
         };
         // Responses are written whole; waiting to coalesce them only adds latency.
         let _ = socket.set_nodelay(true);
-        let transport = match &self.config.tls {
-            None => Transport::plain(socket),
-            Some(tls_config) => match Transport::tls(socket, Arc::clone(tls_config)) {
-                Ok(transport) => transport,
-                Err(error) => {
-                    tracing::warn!(%error, "could not start a TLS session");
-                    self.memory.release(slot_index);
-                    return;
-                }
-            },
-        };
-        let mut session = Session::new(transport, now, &self.config);
+        let mut session = Session::new(socket, now, &self.config);
         // Both interests, once: the poller is edge-triggered, and a connection is driven until
         // its socket would block (or put on the ready queue), so an edge is never lost.
         if let Err(error) = self.poll.registry().register(
@@ -346,7 +334,8 @@ impl<'a, H: Handler> Server<'a, H> {
             return;
         };
         let _ = self.poll.registry().deregister(session.socket_mut());
-        session.close();
+        // Dropping the session closes its socket.
+        drop(session);
         self.memory.release(slot_index);
     }
 }

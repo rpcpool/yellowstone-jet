@@ -164,7 +164,7 @@ const fn round_up(value: usize, align: usize) -> usize {
 ///
 /// Built only by [`ServerMemory::format`], then handed to
 /// [`Server::new`](crate::Server::new). The server allocates nothing more for its
-/// connections; a TLS session still allocates inside `rustls`.
+/// connections.
 ///
 /// # Examples
 ///

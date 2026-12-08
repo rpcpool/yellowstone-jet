@@ -46,22 +46,12 @@ pub(crate) enum Action<'b> {
     Close,
 }
 
-/// What the transport under a connection is doing, which the connection cannot see itself.
-/// Plain TCP is always the default: nothing unsent, no handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct TransportState {
-    /// The transport accepted bytes it has not managed to send yet (TLS records).
-    pub has_unsent_bytes: bool,
-    /// The TLS handshake is still running.
-    pub is_handshaking: bool,
-}
-
 /// What the connection is waiting for; decides which timeout applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     /// Between requests, nothing buffered: `idle_timeout`.
     Idle,
-    /// Part of a request is buffered, or the TLS handshake is running: `request_timeout`.
+    /// Part of a request is buffered: `request_timeout`.
     Receiving,
     /// A response is still leaving: `request_timeout`.
     Sending,
@@ -72,7 +62,7 @@ enum Activity {
 /// # Examples
 ///
 /// ```ignore
-/// let mut connection = Connection::new(now, &config, TransportState::default());
+/// let mut connection = Connection::new(now, &config);
 /// let mut turn = connection.turn(&config);
 /// loop {
 ///     match turn.next_action(&mut buffers, &mut handler) {
@@ -81,7 +71,7 @@ enum Activity {
 ///         Action::Yield | Action::Close => break,
 ///     }
 /// }
-/// turn.finish(now, TransportState::default());
+/// turn.finish(now);
 /// ```
 pub(crate) struct Connection {
     /// `receive[..received]` holds bytes not consumed yet.
@@ -106,15 +96,13 @@ impl Connection {
     ///
     /// * `now` - The current time.
     /// * `config` - Supplies the timeouts.
-    /// * `transport` - What the transport is doing; over TLS the handshake is running, so the
-    ///   connection starts `Receiving` and a client that never finishes it is cut off by
-    ///   `request_timeout` rather than `idle_timeout`.
     ///
     /// # Returns
     ///
-    /// A connection with empty buffers, waiting for its first request.
-    pub(crate) fn new(now: Instant, config: &Config, transport: TransportState) -> Self {
-        let mut connection = Self {
+    /// A connection with empty buffers, waiting for its first request: idle, so it expires
+    /// after `idle_timeout` if no request starts.
+    pub(crate) fn new(now: Instant, config: &Config) -> Self {
+        Self {
             received: 0,
             send_start: 0,
             send_end: 0,
@@ -122,11 +110,8 @@ impl Connection {
             close_after_flush: false,
             continue_sent: false,
             activity: Activity::Idle,
-            deadline: now,
-        };
-        connection.activity = connection.current_activity(transport);
-        connection.deadline = now + timeout_for(connection.activity, config);
-        connection
+            deadline: now + timeout_for(Activity::Idle, config),
+        }
     }
 
     /// Whether the connection has outlived its timeout.
@@ -159,20 +144,16 @@ impl Connection {
         }
     }
 
-    /// What the connection is doing now, from its cursors and its transport.
-    ///
-    /// # Arguments
-    ///
-    /// * `transport` - What the transport is doing.
+    /// What the connection is doing now, from its cursors.
     ///
     /// # Returns
     ///
-    /// [`Activity::Sending`] while bytes are queued or unsent, [`Activity::Receiving`] while a
-    /// request is partly buffered or the TLS handshake runs, otherwise [`Activity::Idle`].
-    const fn current_activity(&self, transport: TransportState) -> Activity {
-        if self.send_start < self.send_end || transport.has_unsent_bytes {
+    /// [`Activity::Sending`] while bytes are queued, [`Activity::Receiving`] while a request is
+    /// partly buffered, otherwise [`Activity::Idle`].
+    const fn current_activity(&self) -> Activity {
+        if self.send_start < self.send_end {
             Activity::Sending
-        } else if self.received > 0 || transport.is_handshaking {
+        } else if self.received > 0 {
             Activity::Receiving
         } else {
             Activity::Idle
@@ -203,7 +184,7 @@ impl Connection {
 ///         Action::Close => break Drive::Close,
 ///     }
 /// };
-/// turn.finish(now, TransportState::default());
+/// turn.finish(now);
 /// ```
 #[must_use = "end the turn with `finish`, which restarts the deadline"]
 pub(crate) struct Turn<'c> {
@@ -314,10 +295,9 @@ impl Turn<'_> {
     /// # Arguments
     ///
     /// * `now` - The current time.
-    /// * `transport` - What the transport is doing at the end of the turn.
-    pub(crate) fn finish(self, now: Instant, transport: TransportState) {
+    pub(crate) fn finish(self, now: Instant) {
         let connection = self.connection;
-        let activity = connection.current_activity(transport);
+        let activity = connection.current_activity();
         if activity != connection.activity {
             connection.activity = activity;
             connection.deadline = now + timeout_for(activity, self.config);
@@ -450,16 +430,16 @@ mod tests {
 
     impl Harness {
         fn new(config: Config) -> Self {
-            Self::starting_at(config, Instant::now(), TransportState::default())
+            Self::starting_at(config, Instant::now())
         }
 
-        fn starting_at(config: Config, now: Instant, transport: TransportState) -> Self {
+        fn starting_at(config: Config, now: Instant) -> Self {
             let buffers = Buffers {
                 receive: vec![0; 16 * 1024].leak(),
                 send: vec![0; 16 * 1024].leak(),
             };
             Self {
-                connection: Connection::new(now, &config, transport),
+                connection: Connection::new(now, &config),
                 buffers,
                 config,
                 handler: Echo::default(),
@@ -476,7 +456,7 @@ mod tests {
             self.inbound.extend_from_slice(bytes);
         }
 
-        /// One turn at `now`, as the driver takes it, with a plain transport.
+        /// One turn at `now`, as the driver takes it.
         fn turn_at(&mut self, now: Instant) -> Outcome {
             let mut turn = self.connection.turn(&self.config);
             let outcome = loop {
@@ -508,7 +488,7 @@ mod tests {
                     Action::Close => break Outcome::Close,
                 }
             };
-            turn.finish(now, TransportState::default());
+            turn.finish(now);
             outcome
         }
 
@@ -961,29 +941,17 @@ mod tests {
     }
 
     #[test]
-    fn new_plain_connection_expires_after_the_idle_timeout() {
+    fn new_connection_expires_after_the_idle_timeout() {
         let start = Instant::now();
-        let harness = Harness::starting_at(timed_config(), start, TransportState::default());
+        let harness = Harness::starting_at(timed_config(), start);
         assert!(!harness.connection.is_expired(start + IDLE - TICK));
         assert!(harness.connection.is_expired(start + IDLE));
     }
 
     #[test]
-    fn new_tls_connection_must_finish_its_handshake_within_the_request_timeout() {
-        let start = Instant::now();
-        let handshaking = TransportState {
-            has_unsent_bytes: false,
-            is_handshaking: true,
-        };
-        let harness = Harness::starting_at(timed_config(), start, handshaking);
-        assert!(!harness.connection.is_expired(start + REQUEST - TICK));
-        assert!(harness.connection.is_expired(start + REQUEST));
-    }
-
-    #[test]
     fn request_timeout_counts_from_the_first_byte_and_trickling_does_not_extend_it() {
         let start = Instant::now();
-        let mut harness = Harness::starting_at(timed_config(), start, TransportState::default());
+        let mut harness = Harness::starting_at(timed_config(), start);
         let request = post_echo(b"hello");
         let first_byte = start + Duration::from_secs(30);
         harness.send(&request[..5]);
@@ -1001,7 +969,7 @@ mod tests {
     #[test]
     fn blocked_response_gets_the_request_timeout_and_idle_restarts_once_it_left() {
         let start = Instant::now();
-        let mut harness = Harness::starting_at(timed_config(), start, TransportState::default());
+        let mut harness = Harness::starting_at(timed_config(), start);
         harness.writable = 3;
         harness.send(GET);
         let blocked = start + Duration::from_secs(1);
@@ -1016,25 +984,9 @@ mod tests {
     }
 
     #[test]
-    fn unsent_transport_bytes_count_as_sending() {
-        let start = Instant::now();
-        let mut harness = Harness::starting_at(timed_config(), start, TransportState::default());
-        let later = start + Duration::from_secs(1);
-        let turn = harness.connection.turn(&harness.config);
-        turn.finish(
-            later,
-            TransportState {
-                has_unsent_bytes: true,
-                is_handshaking: false,
-            },
-        );
-        assert!(harness.connection.is_expired(later + REQUEST));
-    }
-
-    #[test]
     fn staying_idle_keeps_the_first_idle_deadline() {
         let start = Instant::now();
-        let mut harness = Harness::starting_at(timed_config(), start, TransportState::default());
+        let mut harness = Harness::starting_at(timed_config(), start);
         // A turn with nothing to do, much later, does not push the deadline back.
         assert_eq!(
             harness.turn_at(start + Duration::from_secs(50)),

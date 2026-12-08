@@ -1,7 +1,7 @@
 [package]
 name = "yellowstone-jet-http"
 version = "0.1.0"
-description = "Single-threaded mio HTTP/1.1 server over TCP or TLS for Yellowstone Jet"
+description = "Single-threaded mio HTTP/1.1 server over TCP for Yellowstone Jet"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -16,13 +16,8 @@ name = "jet_http"
 [dependencies]
 httparse = { workspace = true }
 mio = { workspace = true, features = ["net", "os-poll"] }
-rustls = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
-rcgen = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs", "std"] }
 
 [lints]
 workspace = true

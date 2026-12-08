@@ -1,4 +1,4 @@
-//! Server configuration: limits, timeouts, scheduling and TLS. How much memory the server
+//! Server configuration: limits, timeouts and scheduling. How much memory the server
 //! has is decided separately, by [`ServerLayout`](crate::ServerLayout).
 
 use {
@@ -7,7 +7,7 @@ use {
         memory::ServerLayout,
         request::Limits,
     },
-    std::{sync::Arc, time::Duration},
+    std::time::Duration,
 };
 
 /// Settings for a [`Server`](crate::Server).
@@ -38,8 +38,8 @@ pub struct Config {
     /// How long a keep-alive connection may sit with no request in progress before it is
     /// closed.
     pub idle_timeout: Duration,
-    /// How long one request may take, counted from its first byte (or, over TLS, from the
-    /// start of the handshake) until its response is fully written. It is not extended by
+    /// How long one request may take, counted from its first byte until its response is
+    /// fully written. It is not extended by
     /// progress, so a client that trickles bytes is still cut off. Also bounds how long a
     /// response may take to drain to a client that stopped reading.
     pub request_timeout: Duration,
@@ -47,14 +47,11 @@ pub struct Config {
     /// step is one read from the socket or one request answered. A connection that uses up
     /// its budget gets another turn after every other ready connection had one.
     pub drive_budget: u32,
-    /// Serve TLS with this configuration, or plain TCP when `None`. Set its
-    /// `alpn_protocols` to `[b"http/1.1".to_vec()]`: this crate speaks nothing else.
-    pub tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl Default for Config {
     /// 4 KiB of head and 12 KiB of body (together the default 16 KiB receive buffer), 60 s
-    /// idle, 10 s per request, a budget of 16 steps, plain TCP.
+    /// idle, 10 s per request, a budget of 16 steps.
     fn default() -> Self {
         Self {
             max_head_bytes: 4 * 1024,
@@ -62,7 +59,6 @@ impl Default for Config {
             idle_timeout: Duration::from_secs(60),
             request_timeout: Duration::from_secs(10),
             drive_budget: 16,
-            tls: None,
         }
     }
 }
