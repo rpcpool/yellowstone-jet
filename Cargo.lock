@@ -2493,6 +2493,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jetz"
+version = "0.0.0"
+dependencies = [
+ "jetz-sys",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "jetz-sys"
+version = "0.0.0"
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8001,6 +8014,51 @@ dependencies = [
  "x509-parser",
  "yellowstone-grpc-client 15.0.0",
  "yellowstone-grpc-proto 14.0.1",
+ "yellowstone-shield-store",
+ "zeroize",
+]
+
+[[package]]
+name = "yellowstone-jet2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bs58",
+ "clap",
+ "form_urlencoded",
+ "futures",
+ "jetz",
+ "jsonrpsee",
+ "lazy_static",
+ "prometheus",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "solana-client",
+ "solana-clock 3.2.1",
+ "solana-hash",
+ "solana-keypair",
+ "solana-message",
+ "solana-pubkey 4.4.0",
+ "solana-rpc-client-api",
+ "solana-signature",
+ "solana-signer",
+ "solana-system-interface",
+ "solana-transaction",
+ "solana-transaction-status-client-types",
+ "thiserror 2.0.21",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "wincode",
+ "yellowstone-jet",
+ "yellowstone-jet-http",
+ "yellowstone-jet-tpu-client",
  "yellowstone-shield-store",
  "zeroize",
 ]

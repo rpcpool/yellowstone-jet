@@ -200,7 +200,7 @@ impl TransactionHandler {
         let config_with_forwarding_policies = config_with_forwarding_policies.unwrap_or_default();
         let config = config_with_forwarding_policies.config;
 
-        let (wire_transaction, transaction) = self.prepare_transaction(data, config).await?;
+        let (wire_transaction, transaction) = self.prepare_transaction(data, config)?;
         let signature = transaction.signatures[0];
 
         let signer = transaction.message.static_account_keys()[0];
@@ -222,7 +222,7 @@ impl TransactionHandler {
         Ok(signature.to_string())
     }
 
-    async fn prepare_transaction(
+    fn prepare_transaction(
         &self,
         data: String,
         config: RpcSendTransactionConfig,

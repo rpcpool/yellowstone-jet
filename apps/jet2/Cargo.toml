@@ -1,0 +1,66 @@
+[package]
+name = "yellowstone-jet2"
+version = "0.1.0"
+description = "Jet on synchronous threads: a jet-http ingress, a jetz TPU sender, and tokio only for gRPC and RPC"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "jet2"
+
+[[bin]]
+name = "jet2"
+path = "src/bin/jet2.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+bs58 = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+form_urlencoded = "1"
+futures = { workspace = true }
+jetz = { path = "../../../ztpu/rust/jetz" }
+lazy_static = { workspace = true }
+prometheus = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+solana-client = { workspace = true }
+solana-clock = { workspace = true }
+solana-hash = { workspace = true, features = ["atomic", "copy"] }
+solana-keypair = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-rpc-client-api = { workspace = true }
+solana-signature = { workspace = true }
+solana-signer = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
+solana-transaction-status-client-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
+wincode = { workspace = true }
+zeroize = { workspace = true }
+yellowstone-jet = { path = "../jet" }
+yellowstone-jet-http = { path = "../../crates/jet-http" }
+yellowstone-jet-tpu-client = { workspace = true, features = ["prometheus", "yellowstone-grpc", "shield", "txn-info-cap-192"] }
+yellowstone-shield-store = { workspace = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+[dev-dependencies]
+jsonrpsee = { workspace = true, features = ["server"] }
+solana-message = { workspace = true }
+solana-system-interface = { workspace = true, features = ["bincode"] }
+serde_yaml = { workspace = true }
+
+[lints]
+workspace = true

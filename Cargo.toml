@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/jet",
     "apps/jet-txn-landing-elt",
+    "apps/jet2",
     "crates/jet-http",
     "crates/tpu-client",
 ]
