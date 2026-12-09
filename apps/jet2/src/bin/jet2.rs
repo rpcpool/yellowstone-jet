@@ -11,18 +11,22 @@ use {
     anyhow::Context,
     clap::Parser,
     futures::FutureExt,
-    jet_http::{Config as HttpConfig, Server, ServerLayout},
+    jet_http::{Config as HttpConfig, Server, ServerParams},
     jet2::{
         admin::{self, AdminDeps, AdminHandler},
-        carve::REGION_ALIGN,
         config::ConfigJet2,
         ingress::{IngressDeps, IngressHandler},
-        link::{ring::RingLayout, slot_link::SlotLinkLayout},
+        link::{
+            ring::{Ring, RingParams},
+            slot_link::SlotLinkParams,
+        },
+        mem::region::Region,
         messages::REQUEST_SLOT_SIZE,
         metrics as jet2_metrics,
-        sender::{Sender, SenderDeps, SenderLayout},
-        topology::Topology,
+        sender::{Sender, SenderDeps, SenderParams},
+        topo::{Plan, PlanParams},
         trace,
+        transaction::TipAddresses,
     },
     solana_keypair::Keypair,
     solana_signer::Signer,
@@ -48,13 +52,12 @@ use {
     yellowstone_jet::{
         blockhash_queue::{BlockHeightService, BlockhashQueue},
         cluster_tpu_info::{ClusterTpuInfo, ClusterTpuInfoProvider},
-        config::load_config,
         grpc_geyser::{GeyserStreams, GeyserSubscriber},
         grpc_lewis::create_lewis_pipeline,
         metrics::jet as jet_metrics,
         rpc::admin::TpuActivityTracker,
         setup_tracing,
-        tip::{MinTipLamports, TipAccounts},
+        tip::MinTipLamports,
         transactions::{AlwaysAllowTransactionPolicyStore, FanoutConfig, TransactionPolicyStore},
         txn_trace_drain::HttpTxnTraceDrain,
         util::WaitShutdown,
@@ -102,7 +105,24 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
+    // Read without tokio: the runtime's size comes from the config.
+    let config: ConfigJet2 =
+        serde_yaml::from_slice(&std::fs::read(&args.config).context("failed to read config")?)?;
+    let tip_addresses = args
+        .tipping_addr_file
+        .as_deref()
+        .map(TipAddresses::load)
+        .transpose()?;
+    check(&config)?;
+    if args.check {
+        return Ok(());
+    }
+    setup_tracing(config.tracing.json)?;
+    // A multi-threaded runtime even with one worker: tasks then run while the main thread
+    // is outside `block_on` (startup, and shutdown, when the trace forwarder must keep
+    // draining while the sender drains).
     let tokio = Builder::new_multi_thread()
+        .worker_threads(config.jet2.tokio_worker_threads.get())
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
             let id = ATOMIC_ID.fetch_add(1, Ordering::Relaxed);
@@ -110,18 +130,7 @@ fn main() -> anyhow::Result<()> {
         })
         .enable_all()
         .build()?;
-    let config: ConfigJet2 = tokio.block_on(load_config(&args.config))?;
-    let tip_accounts = args
-        .tipping_addr_file
-        .as_deref()
-        .map(TipAccounts::load)
-        .transpose()?;
-    check(&config)?;
-    if args.check {
-        return Ok(());
-    }
-    setup_tracing(config.tracing.json)?;
-    run(&tokio, config, tip_accounts, args.min_tip_lamports)
+    run(&tokio, config, tip_addresses, args.min_tip_lamports)
 }
 
 /// What the tokio side hands the threads: jet's upstream services, started.
@@ -248,22 +257,6 @@ async fn start_upstream(
     })
 }
 
-/// Reserves `len` bytes aligned to [`REGION_ALIGN`] for the life of the process. This is the
-/// only allocation of the threads' memory; [`Topology::format`] carves it.
-///
-/// # Arguments
-///
-/// * `len` - [`Topology::footprint`].
-///
-/// # Returns
-///
-/// The region, zeroed.
-fn reserve_region(len: usize) -> &'static mut [u8] {
-    let slab = vec![0u8; len + REGION_ALIGN].leak();
-    let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-    &mut slab[offset..offset + len]
-}
-
 /// Runs jet2 until SIGINT, a thread stopping or a tokio task ending, then shuts it down:
 /// threads first, then jetz, then the tokio tasks.
 ///
@@ -271,7 +264,7 @@ fn reserve_region(len: usize) -> &'static mut [u8] {
 ///
 /// * `tokio` - The runtime for jet's upstream code and the trace forwarder.
 /// * `config` - jet2's config.
-/// * `tip_accounts` - Addresses `/api/v1/send-via-tip` accepts tips to.
+/// * `tip_addresses` - Addresses `/api/v1/send-via-tip` accepts tips to.
 /// * `min_tip_lamports` - The initial minimum tip.
 ///
 /// # Returns
@@ -284,7 +277,7 @@ fn reserve_region(len: usize) -> &'static mut [u8] {
 fn run(
     tokio: &TokioRuntime,
     mut config: ConfigJet2,
-    tip_accounts: Option<TipAccounts>,
+    tip_addresses: Option<TipAddresses>,
     min_tip_lamports: u64,
 ) -> anyhow::Result<()> {
     jet_metrics::init();
@@ -298,12 +291,18 @@ fn run(
     let upstream = tokio.block_on(start_upstream(&config, &mut tasks, &cancel))?;
 
     let extra_fanout = config.extra_fanout().to_vec();
-    let topology = build_topology(&config)?;
-    let footprint = topology.footprint()?;
-    info!(footprint, "reserving the threads' memory");
-    let memory = topology.format(reserve_region(footprint))?;
+    let plan = Plan::new(plan_params(&config)?)?;
+    info!(footprint = plan.footprint(), "mapping the threads' region");
+    // The only allocation of the threads' objects; kept until the process exits, since the
+    // trace forwarder (a tokio task) holds one end of the trace ring.
+    let region = Region::map(plan.footprint())
+        .context("mapping the threads' region")?
+        .leak();
+    let formatted = plan.format(region)?;
 
-    if let (Some(records), Some(sink)) = (memory.traces_in, upstream.trace_sink) {
+    // The trace ring: the sender thread produces, the trace forwarder consumes.
+    let (traces_out, traces_in) = formatted.trace_ring.map(Ring::join).unzip();
+    if let (Some(records), Some(sink)) = (traces_in, upstream.trace_sink) {
         tasks.spawn_on(
             trace::forward(records, sink, cancel.child_token()).map(|()| "trace_forwarder"),
             tokio.handle(),
@@ -322,40 +321,44 @@ fn run(
 
     let activity = Arc::new(TpuActivityTracker::default());
     let min_tip_lamports = Arc::new(MinTipLamports::new(min_tip_lamports));
-    match &tip_accounts {
-        Some(tip_accounts) => info!(
-            tipping_addresses = tip_accounts.len(),
+    match &tip_addresses {
+        Some(tip_addresses) => info!(
+            tipping_addresses = tip_addresses.len(),
             "send-via-tip endpoint enabled"
         ),
         None => warn!("send-via-tip endpoint disabled: no --tipping-addr-file"),
     }
 
+    // The request link: the ingress thread produces, the sender thread consumes.
+    let (requests_out, requests_in) = formatted.request_link.join();
     let ingress_listener = TcpListener::bind(config.listen_solana_like.bind[0])
         .context("binding the transaction port")?;
     let ingress_server = Server::new(
         ingress_listener,
         HttpConfig::default(),
-        memory.ingress_server,
+        formatted.ingress_server,
         IngressHandler::new(
             IngressDeps {
-                requests: memory.requests_out,
-                tip_accounts,
+                requests: requests_out,
+                tip_addresses,
                 min_tip_lamports: Arc::clone(&min_tip_lamports),
                 fail_on_preflight: config.listen_solana_like.fail_on_preflight,
                 log_invalid_txn: config.log_invalid_txn,
             },
-            memory.ingress_response,
+            formatted.ingress_response,
         ),
     )?;
+    // The identity link: the admin thread produces, the sender thread consumes.
+    let (identities_out, identities_in) = formatted.identity_link.join();
     let admin_listener =
         TcpListener::bind(config.listen_admin.bind[0]).context("binding the admin port")?;
     let admin_server = Server::new(
         admin_listener,
         admin::server_config(),
-        memory.admin_server,
+        formatted.admin_server,
         AdminHandler::new(
             AdminDeps {
-                identities: memory.identities_out,
+                identities: identities_out,
                 initial_identity: identity.pubkey(),
                 allowed_identity: config.identity.expected,
                 cluster_tpu_info: Arc::new(upstream.cluster_tpu_info.clone())
@@ -363,7 +366,7 @@ fn run(
                 min_tip_lamports,
                 activity: Arc::clone(&activity),
             },
-            memory.admin_response,
+            formatted.admin_response,
         ),
     )?;
     let ingress_shutdown = ingress_server.shutdown_handle();
@@ -378,10 +381,10 @@ fn run(
     let mut sender = Sender::new(
         &jetz,
         jetz::Identity::Seed(*identity.secret_bytes()),
-        memory.sender_tables,
-        memory.requests_in,
-        memory.identities_in,
-        memory.traces_out,
+        formatted.sender_tables,
+        requests_in,
+        identities_in,
+        traces_out,
         SenderDeps {
             cluster_tpu_info: upstream.cluster_tpu_info,
             block_heights: Arc::new(upstream.blockhash_queue)
@@ -415,13 +418,16 @@ fn run(
 
         let reason = tokio.block_on(wait_for_stop(&mut tasks, &thread_stopped, &jetz));
         warn!("shutting down: {reason}");
-        // Ingress first: once it has returned nothing more is published, so the sender can
-        // route everything already accepted and then return.
+        // Both producers first: once ingress and admin have returned nothing more is
+        // published on either link, so the sender routes every request already accepted,
+        // wipes every identity change still pending, and then returns.
         ingress_shutdown.shutdown();
         log_server_end("ingress", join_thread("ingress", ingress));
-        stop.store(true, Ordering::Release);
         admin_shutdown.shutdown();
         log_server_end("admin", join_thread("admin", admin));
+        // Release: pairs with the sender's Acquire load, so its drains see everything
+        // the joined threads published.
+        stop.store(true, Ordering::Release);
         if join_thread("sender", sender).is_some() {
             info!("thread sender stopped");
         }
@@ -457,8 +463,8 @@ fn run(
     Ok(())
 }
 
-/// Validates what can be checked without connecting anywhere: the trace drains, every
-/// thread's memory sizes and jetz's config. `--check` runs it, and so does startup, before
+/// Validates what can be checked without connecting anywhere: the trace drains, the sizes
+/// of every object the plan places, and jetz's config. `--check` runs it, and so does startup, before
 /// any connection is made.
 ///
 /// # Arguments
@@ -473,42 +479,40 @@ fn check(config: &ConfigJet2) -> anyhow::Result<()> {
         config.http_txn_trace_drain.is_none() || config.lewis_events.is_none(),
         "http_txn_trace_drain and lewis_events cannot be used together"
     );
-    build_topology(config)?
-        .footprint()
-        .context("jet2 section: invalid sizes")?;
+    Plan::new(plan_params(config)?).context("jet2 section: invalid sizes")?;
     build_jetz_config(config)?;
     Ok(())
 }
 
-/// Sizes every thread's memory and link from the config.
+/// The sizes of every object the plan places, from the config.
 ///
 /// # Arguments
 ///
-/// * `config` - jet2's config; a trace ring is laid out when a trace drain is configured.
+/// * `config` - jet2's config; a trace ring is placed when a trace drain is configured.
 ///
 /// # Returns
 ///
-/// The topology, not yet validated: [`Topology::footprint`] does that.
+/// The plan's params, not yet validated: [`Plan::new`] does that.
 ///
 /// # Errors
 ///
 /// When there are more extra fanout destinations than fit a `u32`.
-fn build_topology(config: &ConfigJet2) -> anyhow::Result<Topology> {
+fn plan_params(config: &ConfigJet2) -> anyhow::Result<PlanParams> {
     let threads = &config.jet2;
     let traces = config.http_txn_trace_drain.is_some() || config.lewis_events.is_some();
-    Ok(Topology {
-        ingress_server: ServerLayout {
+    Ok(PlanParams {
+        ingress_server: ServerParams {
             max_connections: threads.max_http_connections,
             connection_scratch_bytes: INGRESS_CONNECTION_SCRATCH_BYTES,
         },
-        request_link: SlotLinkLayout {
+        request_link: SlotLinkParams {
             slot_count: threads.request_slots,
             slot_size: REQUEST_SLOT_SIZE,
         },
-        trace_ring: traces.then_some(RingLayout {
+        trace_ring: traces.then_some(RingParams {
             depth: threads.trace_ring_depth,
         }),
-        sender: SenderLayout {
+        sender: SenderParams {
             dedup_capacity: threads.dedup_capacity,
             payload_slots: threads.jetz.payload_slots,
             leader_window: threads.leader_window,

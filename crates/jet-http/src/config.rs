@@ -1,10 +1,10 @@
 //! Server configuration: limits, timeouts and scheduling. How much memory the server
-//! has is decided separately, by [`ServerLayout`](crate::ServerLayout).
+//! has is decided separately, by [`ServerParams`].
 
 use {
     crate::{
         error::{ConfigError, RequestExceedsReceiveBuffer},
-        memory::ServerLayout,
+        memory::ServerParams,
         request::Limits,
     },
     std::time::Duration,
@@ -13,7 +13,7 @@ use {
 /// Settings for a [`Server`](crate::Server).
 ///
 /// Start from [`Config::default`] and override fields. [`Server::new`](crate::Server::new)
-/// calls [`Config::validate`] against the memory's layout, so an invalid value is refused
+/// calls [`Config::validate`] against the memory's params, so an invalid value is refused
 /// before the listener is registered.
 ///
 /// # Examples
@@ -24,7 +24,7 @@ use {
 ///     idle_timeout: Duration::from_secs(5),
 ///     ..Config::default()
 /// };
-/// config.validate(&ServerLayout::default())?;
+/// config.validate(&ServerParams::default())?;
 /// ```
 #[derive(Clone)]
 pub struct Config {
@@ -33,7 +33,7 @@ pub struct Config {
     pub max_head_bytes: usize,
     /// Largest `Content-Length` accepted. A larger one is answered with `413` and the
     /// connection closed, before any body byte is read. `max_head_bytes + max_body_bytes`
-    /// must fit [`ServerLayout::receive_bytes`].
+    /// must fit [`ServerParams::receive_bytes`].
     pub max_body_bytes: usize,
     /// How long a keep-alive connection may sit with no request in progress before it is
     /// closed.
@@ -64,11 +64,11 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Checks that every setting can work with memory formatted for `layout`.
+    /// Checks that every setting can work with memory formatted for `params`.
     ///
     /// # Arguments
     ///
-    /// * `layout` - The layout the server's memory was formatted for.
+    /// * `params` - The params the server's memory was formatted for.
     ///
     /// # Returns
     ///
@@ -80,16 +80,16 @@ impl Config {
     /// [`ConfigError::RequestExceedsReceiveBuffer`], [`ConfigError::ZeroIdleTimeout`],
     /// [`ConfigError::ZeroRequestTimeout`], [`ConfigError::ZeroDriveBudget`]. Fix the
     /// setting; retrying unchanged cannot help.
-    pub const fn validate(&self, layout: &ServerLayout) -> Result<(), ConfigError> {
+    pub const fn validate(&self, params: &ServerParams) -> Result<(), ConfigError> {
         if self.max_head_bytes == 0 {
             return Err(ConfigError::NoHeadBytes);
         }
         let request_bytes = self.max_head_bytes.saturating_add(self.max_body_bytes);
-        if request_bytes > layout.receive_bytes() {
+        if request_bytes > params.receive_bytes() {
             return Err(ConfigError::RequestExceedsReceiveBuffer(
                 RequestExceedsReceiveBuffer {
                     request_bytes,
-                    receive_bytes: layout.receive_bytes(),
+                    receive_bytes: params.receive_bytes(),
                 },
             ));
         }
@@ -122,14 +122,14 @@ impl Config {
 mod tests {
     use super::*;
 
-    const LAYOUT: ServerLayout = ServerLayout {
+    const PARAMS: ServerParams = ServerParams {
         max_connections: 1,
         connection_scratch_bytes: 32 * 1024,
     };
 
     #[test]
     fn default_config_validates_against_the_default_layout() {
-        assert_eq!(Config::default().validate(&ServerLayout::default()), Ok(()));
+        assert_eq!(Config::default().validate(&ServerParams::default()), Ok(()));
     }
 
     #[test]
@@ -137,7 +137,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(
             config.max_head_bytes + config.max_body_bytes,
-            ServerLayout::default().receive_bytes()
+            ServerParams::default().receive_bytes()
         );
     }
 
@@ -148,7 +148,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            config.validate(&LAYOUT),
+            config.validate(&PARAMS),
             Err(ConfigError::RequestExceedsReceiveBuffer(
                 RequestExceedsReceiveBuffer {
                     request_bytes: 16 * 1024 + 1,
@@ -166,7 +166,7 @@ mod tests {
             ..Config::default()
         };
         assert!(matches!(
-            config.validate(&LAYOUT),
+            config.validate(&PARAMS),
             Err(ConfigError::RequestExceedsReceiveBuffer(_))
         ));
     }
@@ -177,7 +177,7 @@ mod tests {
             max_head_bytes: 0,
             ..Config::default()
         };
-        assert_eq!(config.validate(&LAYOUT), Err(ConfigError::NoHeadBytes));
+        assert_eq!(config.validate(&PARAMS), Err(ConfigError::NoHeadBytes));
     }
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
             idle_timeout: Duration::ZERO,
             ..Config::default()
         };
-        assert_eq!(config.validate(&LAYOUT), Err(ConfigError::ZeroIdleTimeout));
+        assert_eq!(config.validate(&PARAMS), Err(ConfigError::ZeroIdleTimeout));
     }
 
     #[test]
@@ -196,7 +196,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            config.validate(&LAYOUT),
+            config.validate(&PARAMS),
             Err(ConfigError::ZeroRequestTimeout)
         );
     }
@@ -207,7 +207,7 @@ mod tests {
             drive_budget: 0,
             ..Config::default()
         };
-        assert_eq!(config.validate(&LAYOUT), Err(ConfigError::ZeroDriveBudget));
+        assert_eq!(config.validate(&PARAMS), Err(ConfigError::ZeroDriveBudget));
     }
 
     #[test]
@@ -217,7 +217,7 @@ mod tests {
             max_body_bytes: 0,
             ..Config::default()
         };
-        assert_eq!(config.validate(&LAYOUT), Ok(()));
+        assert_eq!(config.validate(&PARAMS), Ok(()));
     }
 
     #[test]

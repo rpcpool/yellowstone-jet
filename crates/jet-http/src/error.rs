@@ -3,10 +3,10 @@
 
 use std::io;
 
-/// A [`ServerLayout`](crate::ServerLayout) setting that
-/// [`ServerLayout::validate`](crate::ServerLayout::validate) refused.
+/// A [`ServerParams`](crate::ServerParams) setting that
+/// [`ServerParams::validate`](crate::ServerParams::validate) refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum LayoutError {
+pub enum ParamsError {
     /// `max_connections` is zero, so the server could never accept a client.
     #[error("`max_connections` must be at least 1")]
     NoConnections,
@@ -31,11 +31,11 @@ pub enum LayoutError {
 }
 
 /// The region given to [`ServerMemory::format`](crate::ServerMemory::format) is shorter than
-/// the layout's footprint.
+/// the params' footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("memory region has {available} bytes, the layout needs {needed}")]
+#[error("memory region has {available} bytes, the params need {needed}")]
 pub struct RegionTooSmall {
-    /// [`ServerLayout::footprint`](crate::ServerLayout::footprint) of the layout.
+    /// [`ServerParams::footprint`](crate::ServerParams::footprint) of the params.
     pub needed: usize,
     /// Length of the region given.
     pub available: usize,
@@ -44,14 +44,14 @@ pub struct RegionTooSmall {
 /// Why [`ServerMemory::format`](crate::ServerMemory::format) refused a region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
-    /// The layout is invalid; nothing was written.
-    #[error("invalid layout: {0}")]
-    Layout(#[from] LayoutError),
+    /// The params are invalid; nothing was written.
+    #[error("invalid params: {0}")]
+    Params(#[from] ParamsError),
     /// The region does not start at a multiple of
-    /// [`ServerLayout::ALIGN`](crate::ServerLayout::ALIGN); the value is its address.
-    #[error("memory region at {0:#x} is not aligned to {align}", align = crate::ServerLayout::ALIGN)]
+    /// [`ServerParams::ALIGNMENT`](crate::ServerParams::ALIGNMENT); the value is its address.
+    #[error("memory region at {0:#x} is not aligned to {alignment}", alignment = crate::ServerParams::ALIGNMENT)]
     Misaligned(usize),
-    /// The region is too short; reserve [`ServerLayout::footprint`](crate::ServerLayout::footprint) bytes.
+    /// The region is too short; it needs [`ServerParams::footprint`](crate::ServerParams::footprint) bytes.
     #[error(transparent)]
     TooSmall(#[from] RegionTooSmall),
 }
@@ -64,7 +64,7 @@ pub enum FormatError {
 pub struct RequestExceedsReceiveBuffer {
     /// `max_head_bytes + max_body_bytes`, saturated at `usize::MAX`.
     pub request_bytes: usize,
-    /// [`ServerLayout::receive_bytes`](crate::ServerLayout::receive_bytes) of the memory.
+    /// [`ServerParams::receive_bytes`](crate::ServerParams::receive_bytes) of the memory.
     pub receive_bytes: usize,
 }
 

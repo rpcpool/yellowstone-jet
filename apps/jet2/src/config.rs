@@ -9,6 +9,7 @@
 //! ```yaml
 //! jet2:
 //!   leader_window: 10        # distinct upcoming leaders kept connected
+//!   tokio_worker_threads: 1  # threads for geyser, RPC, Shield and the trace drains
 //!   request_slots: 1024      # transactions waiting between ingress and sender
 //!   jetz:
 //!     payload_slots: 4096    # transactions in flight inside jetz
@@ -16,7 +17,7 @@
 
 use {
     serde::{Deserialize, de::IgnoredAny},
-    std::{net::SocketAddr, path::PathBuf},
+    std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf},
     yellowstone_jet::{
         config::{
             ConfigIdentity, ConfigLewisEvents, ConfigListenAdmin, ConfigListenSolanaLike,
@@ -102,6 +103,10 @@ pub struct ConfigThreads {
     /// Trace records that may wait for the tokio forwarder: a power of two. Records beyond
     /// it are dropped and counted.
     pub trace_ring_depth: u32,
+    /// Worker threads of the tokio runtime, which runs only jet's upstream code (geyser,
+    /// RPC, Shield) and the trace drains. One is enough without a trace drain; with one under
+    /// heavy load, a second keeps geyser's slot updates on time.
+    pub tokio_worker_threads: NonZeroUsize,
     /// The QUIC client.
     pub jetz: ConfigJetz,
 }
@@ -114,6 +119,7 @@ impl Default for ConfigThreads {
             max_http_connections: 1024,
             dedup_capacity: 1 << 16,
             trace_ring_depth: 1 << 14,
+            tokio_worker_threads: NonZeroUsize::MIN,
             jetz: ConfigJetz::default(),
         }
     }
@@ -184,6 +190,15 @@ mod tests {
         assert_eq!(section.request_slots, 1024);
         assert_eq!(section.jetz.payload_slots, 1024);
         assert_eq!(section.jetz.conn_mem_bytes, 4 << 20);
+    }
+
+    #[test]
+    fn tokio_worker_threads_defaults_to_one_and_refuses_zero() {
+        let section: ConfigThreads = serde_yaml::from_str("leader_window: 10\n").unwrap();
+        assert_eq!(section.tokio_worker_threads.get(), 1);
+        let section: ConfigThreads = serde_yaml::from_str("tokio_worker_threads: 2\n").unwrap();
+        assert_eq!(section.tokio_worker_threads.get(), 2);
+        assert!(serde_yaml::from_str::<ConfigThreads>("tokio_worker_threads: 0\n").is_err());
     }
 
     #[test]

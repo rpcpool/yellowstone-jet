@@ -15,12 +15,13 @@ use {
     },
     httparse::EMPTY_HEADER,
     std::time::{Duration, Instant},
+    zeroize::Zeroize,
 };
 
 /// The interim response sent to a client that asked for `Expect: 100-continue`.
 const CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
-/// A connection's two buffers, carved from the server's memory by
+/// A connection's two buffers, placed in the server's region by
 /// [`ServerMemory::format`](crate::ServerMemory::format).
 pub(crate) struct Buffers<'a> {
     /// Received bytes: at most one request plus the start of the next.
@@ -315,8 +316,9 @@ impl Turn<'_> {
     /// # Returns
     ///
     /// `true` when something was written to the send buffer: a response, a refusal, or
-    /// `100 Continue`. After a response the request's bytes are consumed and the rest moved to
-    /// the front. After a refusal the connection is marked to close and the rest of the input
+    /// `100 Continue`. After a response the request's bytes are consumed, zeroed first if the
+    /// handler asked with [`ResponseWriter::wipe_request`], and the rest moved to the front.
+    /// After a refusal the connection is marked to close and the rest of the input
     /// is dropped.
     fn answer_buffered<H: Handler>(&mut self, buffers: &mut Buffers<'_>, handler: &mut H) -> bool {
         let connection = &mut *self.connection;
@@ -356,6 +358,11 @@ impl Turn<'_> {
         let sent = handler.handle(&request, response);
         connection.send_start = sent.start();
         connection.send_end = sent.end();
+        if sent.wipes_request() {
+            // Before the move below: it overwrites only as much of the request as there are
+            // pipelined bytes, and copies from past the request, so these stay zero.
+            buffers.receive[..request_len].zeroize();
+        }
 
         // Pipelined bytes after this request move to the front for the next one.
         buffers
@@ -389,7 +396,8 @@ const fn timeout_for(activity: Activity, config: &Config) -> Duration {
 mod tests {
     use {super::*, crate::response::Sent, std::time::Duration};
 
-    /// Answers `/echo` with the body, `HEAD` and everything else with `ok`; counts calls.
+    /// Answers `/echo` with the body, `HEAD` and everything else with `ok`, asking for
+    /// `/secret` requests to be wiped; counts calls.
     #[derive(Default)]
     struct Echo {
         calls: usize,
@@ -400,6 +408,8 @@ mod tests {
             self.calls += 1;
             if request.path() == "/echo" {
                 response.send(200, request.body())
+            } else if request.path() == "/secret" {
+                response.wipe_request().send(200, b"ok")
             } else {
                 response.send(200, b"ok")
             }
@@ -512,6 +522,81 @@ mod tests {
         Waiting,
         Yielded,
         Close,
+    }
+
+    /// Whether `needle` appears anywhere in `haystack`.
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// A `POST` to `path` carrying `body`.
+    fn post(path: &str, body: &[u8]) -> Vec<u8> {
+        let mut request = format!(
+            "POST {path} HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
+    #[test]
+    fn a_request_the_handler_wipes_leaves_nothing_in_the_receive_buffer() {
+        let mut harness = Harness::new(Config::default());
+        let secret = b"secret-key-0123456789abcdef";
+        harness.send(&post("/secret", secret));
+        assert_eq!(harness.run(), Outcome::Waiting);
+        assert_eq!(harness.outbound, OK);
+        assert!(!contains(harness.buffers.receive, secret));
+        assert!(!contains(harness.buffers.receive, b"/secret"));
+        assert!(harness.buffers.receive.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn a_request_the_handler_does_not_wipe_stays_in_the_receive_buffer() {
+        let mut harness = Harness::new(Config::default());
+        let kept = b"not-a-secret-0123456789";
+        harness.send(&post("/other", kept));
+        assert_eq!(harness.run(), Outcome::Waiting);
+        assert_eq!(harness.outbound, OK);
+        assert!(contains(harness.buffers.receive, kept));
+    }
+
+    #[test]
+    fn wiping_keeps_the_pipelined_request_after_it() {
+        let mut harness = Harness::new(Config::default());
+        let secret = b"secret-key-0123456789abcdef";
+        // A short request after a long one: the move covers little of the wiped bytes.
+        let mut bytes = post("/secret", secret);
+        bytes.extend_from_slice(GET);
+        harness.send(&bytes);
+        assert_eq!(harness.run(), Outcome::Waiting);
+        assert_eq!(harness.outbound, [OK, OK].concat());
+        assert_eq!(harness.handler.calls, 2);
+        assert!(!contains(harness.buffers.receive, secret));
+        // The GET was answered from the front of the buffer, and was not wiped itself.
+        assert!(harness.buffers.receive.starts_with(GET));
+    }
+
+    #[test]
+    fn a_pipelined_request_longer_than_the_wiped_one_is_kept_whole() {
+        let mut harness = Harness::new(Config::default());
+        let secret = b"key";
+        let long_body = vec![b'x'; 300];
+        let mut bytes = post("/secret", secret);
+        let second = post("/echo", &long_body);
+        bytes.extend_from_slice(&second);
+        harness.send(&bytes);
+        assert_eq!(harness.run(), Outcome::Waiting);
+        assert_eq!(harness.handler.calls, 2);
+        // The echo answered with its whole body: the wipe did not touch it.
+        assert!(harness.outbound.ends_with(&long_body));
+        assert!(!contains(
+            &harness.buffers.receive[..second.len()],
+            b"/secret"
+        ));
     }
 
     fn post_echo(body: &[u8]) -> Vec<u8> {

@@ -1,5 +1,5 @@
-//! A link between two threads that carries data in fixed-size slots, in memory the caller
-//! formatted. Ported from ztpu's `link/slot_link.zig` (excelsior's frame link).
+//! A link between two threads that carries data in fixed-size slots, in memory the plan
+//! formats. Ported from ztpu's `link/slot_link.zig` (excelsior's frame link).
 //!
 //! The data is written once, in place, into a slot of a pool the two threads share; a small
 //! descriptor naming the slot crosses on one ring; the slot comes back on another ring when
@@ -24,6 +24,9 @@
 //!   descriptor on the ring holds a slot that has not been released, and a slot is on the
 //!   return ring at most once, between its release and the producer taking it back.
 //! * **The consumer may release out of order.**
+//! * **A slot can be wiped.** [`LinkConsumer::release_wiped`] zeroes a slot before giving
+//!   it back, for data that must not stay in the link's memory (a secret key); a
+//!   [`ClaimedSlot`] dropped unpublished is zeroed too.
 //! * **Happens-before:** the producer's writes to a slot come before its descriptor's
 //!   `Release` publish, which the consumer's `Acquire` pop pairs with; the consumer's reads
 //!   come before the return entry's `Release` push, which the producer's `Acquire` pop
@@ -31,17 +34,13 @@
 //!
 //! ```
 //! use jet2::{
-//!     carve::{Carver, Footprint, REGION_ALIGN},
-//!     link::slot_link::{self, SlotLinkLayout},
+//!     link::slot_link::{SlotLink, SlotLinkParams},
+//!     mem::region::Region,
 //! };
 //!
-//! let layout = SlotLinkLayout { slot_count: 4, slot_size: 64 };
-//! let mut footprint = Footprint::default();
-//! layout.add_to::<u32>(&mut footprint);
-//! let mut slab = vec![0u8; footprint.total() + REGION_ALIGN];
-//! let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-//! let mut carver = Carver::new(&mut slab[offset..offset + footprint.total()]);
-//! let (mut producer, mut consumer) = slot_link::format::<u32>(&mut carver, &layout).unwrap();
+//! let params = SlotLinkParams { slot_count: 4, slot_size: 64 };
+//! let mut region = Region::map(SlotLink::<u32>::footprint(&params)?)?;
+//! let (mut producer, mut consumer) = SlotLink::<u32>::new(region.bytes_mut(), &params)?.join();
 //!
 //! // Producer thread: refuse the work when `claim` returns `None`.
 //! let mut slot = producer.claim().expect("a slot is free");
@@ -52,17 +51,19 @@
 //! let received = consumer.pop().unwrap();
 //! assert_eq!((consumer.payload(&received), received.meta), (&b"hello"[..], 42));
 //! consumer.release(received.slot);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use {
     crate::{
-        carve::{Carver, Footprint},
         link::{
             CACHE_LINE, LinkError,
-            ring::{self, RingConsumer, RingLayout, RingProducer},
+            ring::{Ring, RingConsumer, RingParams, RingProducer},
         },
+        mem::layout::{Formatter, Layout, LayoutError, Placement},
     },
     std::{marker::PhantomData, ptr::NonNull},
+    zeroize::Zeroize,
 };
 
 /// What crosses the descriptor ring: which slot, how many of its bytes are used, and the
@@ -77,104 +78,198 @@ pub struct Received<M> {
     pub meta: M,
 }
 
-/// How big a slot link is.
+/// The sizes a slot link is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotLinkLayout {
+pub struct SlotLinkParams {
     /// Number of slots: a power of two, at least 1.
     pub slot_count: u32,
     /// Bytes per slot: a multiple of 64, at least 64.
     pub slot_size: u32,
 }
 
-impl SlotLinkLayout {
-    /// Checks the sizes.
-    ///
-    /// # Errors
-    ///
-    /// [`LinkError::DepthNotPowerOfTwo`] or [`LinkError::BadSlotSize`].
-    pub const fn validate(&self) -> Result<(), LinkError> {
-        if !self.slot_count.is_power_of_two() {
-            return Err(LinkError::DepthNotPowerOfTwo(self.slot_count));
-        }
-        if self.slot_size == 0 || !self.slot_size.is_multiple_of(64) {
-            return Err(LinkError::BadSlotSize(self.slot_size));
-        }
-        Ok(())
-    }
-
-    /// Adds this link's pieces to `footprint`, in the order [`format()`] takes them.
-    ///
-    /// # Arguments
-    ///
-    /// * `footprint` - The running total for the region.
-    pub fn add_to<M>(&self, footprint: &mut Footprint) {
-        let rings = RingLayout {
-            depth: self.slot_count,
-        };
-        rings.add_to::<Received<M>>(footprint);
-        rings.add_to::<u32>(footprint);
-        footprint
-            .add_slice::<u32>(self.slot_count as usize)
-            .add_bytes(
-                self.slot_count as usize * self.slot_size as usize,
-                CACHE_LINE,
-            );
-    }
+/// Where a slot link's parts go inside its memory, from its start.
+#[derive(Debug, Clone, Copy)]
+struct SlotLinkPlacements {
+    /// The descriptor ring, producer to consumer.
+    descriptors: Placement,
+    /// The return ring, consumer to producer.
+    returns: Placement,
+    /// The producer's free stack: one `u32` per slot.
+    free: Placement,
+    /// The slots: `slot_count * slot_size` bytes.
+    slots: Placement,
 }
 
-/// Lays a slot link out in the next pieces of `carver` and returns its two ends.
+/// Places a slot link's parts. [`SlotLink::footprint`] and [`SlotLink::new`] both use it,
+/// so the size computed is the size formatted.
 ///
 /// # Arguments
 ///
-/// * `carver` - Hands out the link's rings, free stack and slots; sized with
-///   [`SlotLinkLayout::add_to`].
-/// * `layout` - Slot count and size.
+/// * `params` - Slot count and size.
 ///
 /// # Returns
 ///
-/// The producer, with every slot free, and the consumer. Each may move to its own thread.
+/// The layout of the link's parts (its footprint and alignment) and their placements.
 ///
 /// # Errors
 ///
 /// [`LinkError::DepthNotPowerOfTwo`], [`LinkError::BadSlotSize`],
-/// [`LinkError::EntryTooAligned`], or [`LinkError::Carve`] if the region is too small.
-pub fn format<'a, M: Copy + 'a>(
-    carver: &mut Carver<'a>,
-    layout: &SlotLinkLayout,
-) -> Result<(LinkProducer<'a, M>, LinkConsumer<'a, M>), LinkError> {
-    layout.validate()?;
-    let rings = RingLayout {
-        depth: layout.slot_count,
-    };
-    let (descriptors_out, descriptors_in) = ring::format::<Received<M>>(carver, &rings)?;
-    let (returns_out, returns_in) = ring::format::<u32>(carver, &rings)?;
-    let free = carver.take_slice::<u32>(layout.slot_count as usize, 0)?;
-    for (slot, entry) in free.iter_mut().enumerate() {
-        // Popped from the top: slot 0 is claimed first.
-        *entry = layout.slot_count - 1 - slot as u32;
+/// [`LinkError::EntryTooAligned`], or [`LinkError::Layout`] if the size overflows `usize`.
+fn place_slot_link<M: Copy>(
+    params: SlotLinkParams,
+) -> Result<(Layout, SlotLinkPlacements), LinkError> {
+    if !params.slot_count.is_power_of_two() {
+        return Err(LinkError::DepthNotPowerOfTwo(params.slot_count));
     }
-    let slots_len = layout.slot_count as usize * layout.slot_size as usize;
-    let slots = carver.take_bytes(slots_len, CACHE_LINE)?;
-    let slots = NonNull::new(slots.as_mut_ptr()).ok_or(LinkError::NullRegion)?;
+    if params.slot_size == 0 || !params.slot_size.is_multiple_of(64) {
+        return Err(LinkError::BadSlotSize(params.slot_size));
+    }
+    let rings = RingParams {
+        depth: params.slot_count,
+    };
+    let slots_len = (params.slot_count as usize)
+        .checked_mul(params.slot_size as usize)
+        .ok_or(LayoutError::Overflow)?;
+    let mut layout = Layout::new();
+    let descriptors = layout.place(
+        Ring::<Received<M>>::ALIGNMENT,
+        Ring::<Received<M>>::footprint(&rings)?,
+    )?;
+    let returns = layout.place(Ring::<u32>::ALIGNMENT, Ring::<u32>::footprint(&rings)?)?;
+    let free = layout.place_array::<u32>(params.slot_count as usize)?;
+    let slots = layout.place(CACHE_LINE, slots_len)?;
     Ok((
-        LinkProducer {
-            descriptors: descriptors_out,
-            returns: returns_in,
-            free_top: free.len(),
+        layout,
+        SlotLinkPlacements {
+            descriptors,
+            returns,
             free,
             slots,
-            slot_size: layout.slot_size as usize,
-            region: PhantomData,
-        },
-        LinkConsumer {
-            descriptors: descriptors_in,
-            returns: returns_out,
-            slots,
-            slot_count: layout.slot_count,
-            slot_size: layout.slot_size as usize,
-            region: PhantomData,
         },
     ))
+}
+
+/// A formatted slot link: both rings empty, every slot free, not joined yet. Holds the
+/// borrow of its memory until [`SlotLink::join`] hands it to the two ends.
+///
+/// # Examples
+///
+/// ```ignore
+/// let link = SlotLink::<TxMeta>::new(mem, &SlotLinkParams { slot_count: 1024, slot_size })?;
+/// let (requests_out, requests_in) = link.join();
+/// let mut slot = requests_out.claim().ok_or(Busy)?;
+/// ```
+pub struct SlotLink<'a, M> {
+    descriptors: Ring<'a, Received<M>>,
+    returns: Ring<'a, u32>,
+    /// Every slot, the top of the stack last: slot 0 is claimed first.
+    free: &'a mut [u32],
+    slots: NonNull<u8>,
+    slot_count: u32,
+    slot_size: usize,
+    region: PhantomData<&'a mut [u8]>,
+}
+
+// SAFETY: a formatted link owns its memory's borrow exclusively; moving it moves that
+// ownership, and the metadata it will carry may move with it.
+unsafe impl<M: Send> Send for SlotLink<'_, M> {}
+
+impl<'a, M: Copy + 'a> SlotLink<'a, M> {
+    /// The alignment a link's memory must start at: a cache line, as its rings and slots
+    /// are.
+    pub const ALIGNMENT: usize = CACHE_LINE;
+
+    /// The bytes a link of `params` needs, from its start at [`SlotLink::ALIGNMENT`].
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - Slot count and size.
+    ///
+    /// # Returns
+    ///
+    /// The link's footprint: its two rings, the free stack and the slots.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::DepthNotPowerOfTwo`] if the slot count is 0 or not a power of two,
+    /// [`LinkError::BadSlotSize`] if the slot size is 0 or not a multiple of 64,
+    /// [`LinkError::EntryTooAligned`] if `M` needs more than a cache line, or
+    /// [`LinkError::Layout`] if the size overflows `usize`.
+    pub fn footprint(params: &SlotLinkParams) -> Result<usize, LinkError> {
+        Ok(place_slot_link::<M>(*params)?.0.footprint())
+    }
+
+    /// Formats a link in `mem`: both rings empty and every slot on the free stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `mem` - At least [`SlotLink::footprint`]`(params)` bytes, starting at a multiple of
+    ///   [`SlotLink::ALIGNMENT`]. Its contents do not matter.
+    /// * `params` - Slot count and size.
+    ///
+    /// # Returns
+    ///
+    /// The formatted link; [`SlotLink::join`] it to get its two ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`SlotLink::footprint`], plus [`LinkError::Format`] if `mem` is too small or
+    /// misaligned. Nothing is written on an error.
+    pub fn new(mem: &'a mut [u8], params: &SlotLinkParams) -> Result<Self, LinkError> {
+        let (layout, placements) = place_slot_link::<M>(*params)?;
+        let rings = RingParams {
+            depth: params.slot_count,
+        };
+        let mut formatter = Formatter::new(mem, &layout)?;
+        let descriptors = Ring::new(formatter.bytes(placements.descriptors)?, &rings)?;
+        let returns = Ring::new(formatter.bytes(placements.returns)?, &rings)?;
+        let free = formatter.array::<u32>(placements.free, 0)?;
+        for (stack_index, entry) in free.iter_mut().enumerate() {
+            // Popped from the top: slot 0 is claimed first.
+            *entry = params.slot_count - 1 - stack_index as u32;
+        }
+        let slots = NonNull::from(formatter.bytes(placements.slots)?).cast::<u8>();
+        Ok(Self {
+            descriptors,
+            returns,
+            free,
+            slots,
+            slot_count: params.slot_count,
+            slot_size: params.slot_size as usize,
+            region: PhantomData,
+        })
+    }
+
+    /// Joins the link: turns it into its producer, with every slot free, and its consumer.
+    ///
+    /// Consumes the link, so each end exists exactly once.
+    ///
+    /// # Returns
+    ///
+    /// The producer and the consumer. Each may move to its own thread.
+    pub const fn join(self) -> (LinkProducer<'a, M>, LinkConsumer<'a, M>) {
+        let (descriptors_out, descriptors_in) = self.descriptors.join();
+        let (returns_out, returns_in) = self.returns.join();
+        (
+            LinkProducer {
+                descriptors: descriptors_out,
+                returns: returns_in,
+                free_top: self.free.len(),
+                free: self.free,
+                slots: self.slots,
+                slot_size: self.slot_size,
+                region: PhantomData,
+            },
+            LinkConsumer {
+                descriptors: descriptors_in,
+                returns: returns_out,
+                slots: self.slots,
+                slot_count: self.slot_count,
+                slot_size: self.slot_size,
+                region: PhantomData,
+            },
+        )
+    }
 }
 
 /// The sending end of a slot link. Owned by one thread at a time.
@@ -199,8 +294,8 @@ impl<'a, M: Copy> LinkProducer<'a, M> {
     /// # Returns
     ///
     /// The slot, or `None` when every slot is in flight: the consumer has not caught up,
-    /// so refuse the work. Dropping the returned [`ClaimedSlot`] without publishing gives
-    /// the slot back.
+    /// so refuse the work. Dropping the returned [`ClaimedSlot`] without publishing zeroes
+    /// the slot and gives it back.
     pub fn claim(&mut self) -> Option<ClaimedSlot<'_, 'a, M>> {
         if self.free_top == 0 {
             while let Some(slot) = self.returns.pop() {
@@ -227,8 +322,8 @@ impl<'a, M: Copy> LinkProducer<'a, M> {
 }
 
 /// A slot claimed by [`LinkProducer::claim`]: write into it, then
-/// [`publish`](ClaimedSlot::publish) it. Dropped unpublished, it goes back to the free
-/// stack.
+/// [`publish`](ClaimedSlot::publish) it. Dropped unpublished, it is zeroed, so nothing
+/// written into it stays behind, and goes back to the free stack.
 pub struct ClaimedSlot<'p, 'a, M: Copy> {
     producer: &'p mut LinkProducer<'a, M>,
     slot: u32,
@@ -241,7 +336,7 @@ impl<M: Copy> ClaimedSlot<'_, '_, M> {
     pub const fn buf_mut(&mut self) -> &mut [u8] {
         let start = self.slot as usize * self.producer.slot_size;
         // SAFETY: `slot` came off the free stack, so this end owns its bytes exclusively
-        // until it is published; `start + slot_size` stays inside the slots piece.
+        // until it is published; `start + slot_size` stays inside the slots placement.
         unsafe {
             std::slice::from_raw_parts_mut(
                 self.producer.slots.as_ptr().add(start),
@@ -281,6 +376,9 @@ impl<M: Copy> ClaimedSlot<'_, '_, M> {
 impl<M: Copy> Drop for ClaimedSlot<'_, '_, M> {
     fn drop(&mut self) {
         if !self.published {
+            // The caller may have written a secret before giving up (or panicking).
+            // Unpublished drops are rare: every caller publishes right after writing.
+            self.buf_mut().zeroize();
             let producer = &mut *self.producer;
             producer.free[producer.free_top] = self.slot;
             producer.free_top += 1;
@@ -326,8 +424,8 @@ impl<M: Copy> LinkConsumer<'_, M> {
         &self.slot_bytes(received.slot)[..received.len as usize]
     }
 
-    /// The whole of a slot, for data the producer placed past `len` (see the link's own
-    /// layout).
+    /// The whole of a slot, for data the producer wrote past `len` (where depends on the
+    /// link's messages).
     ///
     /// # Arguments
     ///
@@ -335,7 +433,7 @@ impl<M: Copy> LinkConsumer<'_, M> {
     ///
     /// # Returns
     ///
-    /// The slot's [`SlotLinkLayout::slot_size`] bytes.
+    /// The slot's [`SlotLinkParams::slot_size`] bytes.
     ///
     /// # Panics
     ///
@@ -364,30 +462,101 @@ impl<M: Copy> LinkConsumer<'_, M> {
         let pushed = self.returns.push(slot);
         debug_assert!(pushed.is_ok(), "return ring sized to the slot count");
     }
+
+    /// Zeroes a slot, all [`SlotLinkParams::slot_size`] bytes of it, then gives it back to
+    /// the producer: [`LinkConsumer::release`] for data that must not stay in the link's
+    /// memory, such as a secret key. Call it in place of `release`, once per popped
+    /// descriptor, after the last read of its bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The descriptor's slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of range.
+    pub fn release_wiped(&mut self, slot: u32) {
+        assert!(slot < self.slot_count, "slot {slot} out of range");
+        let start = slot as usize * self.slot_size;
+        // SAFETY: the slot was published and not released, so the producer does not touch
+        // it, and `&mut self` rules out a `payload` borrow of it still alive.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.slots.as_ptr().add(start), self.slot_size)
+        };
+        // Volatile writes: the compiler cannot drop them as stores nobody reads. They come
+        // before `release`'s `Release` push, so the producer sees zeros when it reuses it.
+        bytes.zeroize();
+        self.release(slot);
+    }
+}
+
+/// A slot link formatted in a region of exactly its footprint, leaked for the test's life,
+/// and joined.
+///
+/// # Arguments
+///
+/// * `slot_count` - Number of slots: a power of two.
+/// * `slot_size` - Bytes per slot: a multiple of 64.
+///
+/// # Returns
+///
+/// The link's producer and consumer.
+///
+/// # Panics
+///
+/// Panics if the sizes are invalid or the region cannot be mapped.
+#[cfg(test)]
+pub(crate) fn leaked_slot_link<M: Copy + 'static>(
+    slot_count: u32,
+    slot_size: u32,
+) -> (LinkProducer<'static, M>, LinkConsumer<'static, M>) {
+    let params = SlotLinkParams {
+        slot_count,
+        slot_size,
+    };
+    let footprint = SlotLink::<M>::footprint(&params).unwrap();
+    let region = crate::mem::region::Region::map(footprint).unwrap().leak();
+    SlotLink::<M>::new(&mut region[..footprint], &params)
+        .unwrap()
+        .join()
 }
 
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::carve::{Footprint, REGION_ALIGN},
-        std::thread,
+        crate::mem::{layout::FormatError, region::Region},
+        std::{mem::size_of, thread},
     };
 
-    fn link<M: Copy + 'static>(slot_count: u32, slot_size: u32) -> (LinkProducer<'static, M>, LinkConsumer<'static, M>) {
-        let layout = SlotLinkLayout {
-            slot_count,
-            slot_size,
-        };
-        let mut footprint = Footprint::default();
-        layout.add_to::<M>(&mut footprint);
-        let len = footprint.total();
-        let slab = vec![0u8; len + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        let mut carver = Carver::new(&mut slab[offset..offset + len]);
-        format(&mut carver, &layout).unwrap()
+    /// A joined slot link; see [`leaked_slot_link`].
+    ///
+    /// # Arguments
+    ///
+    /// * `slot_count` - Number of slots: a power of two.
+    /// * `slot_size` - Bytes per slot: a multiple of 64.
+    ///
+    /// # Returns
+    ///
+    /// The link's producer and consumer.
+    fn link<M: Copy + 'static>(
+        slot_count: u32,
+        slot_size: u32,
+    ) -> (LinkProducer<'static, M>, LinkConsumer<'static, M>) {
+        leaked_slot_link(slot_count, slot_size)
     }
 
+    /// Claims a slot, writes `bytes` into it and publishes it with `meta`.
+    ///
+    /// # Arguments
+    ///
+    /// * `producer` - The link's producer.
+    /// * `bytes` - The payload: at most the slot size.
+    /// * `meta` - The descriptor's metadata.
+    ///
+    /// # Returns
+    ///
+    /// `false` when every slot is in flight: nothing was sent.
     fn send(producer: &mut LinkProducer<'_, u64>, bytes: &[u8], meta: u64) -> bool {
         let Some(mut slot) = producer.claim() else {
             return false;
@@ -414,7 +583,10 @@ mod tests {
         let (mut producer, mut consumer) = link::<u64>(2, 64);
         assert!(send(&mut producer, b"a", 1));
         assert!(send(&mut producer, b"b", 2));
-        assert!(!send(&mut producer, b"c", 3), "backpressure: consumer behind");
+        assert!(
+            !send(&mut producer, b"c", 3),
+            "backpressure: consumer behind"
+        );
         let first = consumer.pop().unwrap();
         // Popped but not released: still in flight.
         assert!(!send(&mut producer, b"c", 3));
@@ -428,6 +600,57 @@ mod tests {
         drop(producer.claim().unwrap());
         assert!(send(&mut producer, b"x", 1));
         assert_eq!(consumer.pop().unwrap().meta, 1);
+    }
+
+    #[test]
+    fn a_claimed_slot_dropped_unpublished_is_zeroed() {
+        let (mut producer, _consumer) = link::<u64>(1, 64);
+        let mut slot = producer.claim().unwrap();
+        slot.buf_mut().fill(0xA5);
+        drop(slot);
+        // One slot: the next claim is the same one.
+        assert!(
+            producer
+                .claim()
+                .unwrap()
+                .buf_mut()
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+    }
+
+    #[test]
+    fn release_wiped_zeroes_the_whole_slot_and_release_leaves_it() {
+        let (mut producer, mut consumer) = link::<u64>(1, 64);
+        let mut slot = producer.claim().unwrap();
+        // Past `len` too: the whole slot is wiped, not only the payload.
+        slot.buf_mut().fill(0xA5);
+        slot.publish(32, 1);
+        let received = consumer.pop().unwrap();
+        consumer.release_wiped(received.slot);
+        let mut slot = producer.claim().unwrap();
+        assert!(slot.buf_mut().iter().all(|&byte| byte == 0));
+
+        // A plain release leaves the bytes as they were.
+        slot.buf_mut().fill(0x5A);
+        slot.publish(64, 2);
+        let received = consumer.pop().unwrap();
+        consumer.release(received.slot);
+        assert!(
+            producer
+                .claim()
+                .unwrap()
+                .buf_mut()
+                .iter()
+                .all(|&byte| byte == 0x5A)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "slot 1 out of range")]
+    fn releasing_wiped_an_out_of_range_slot_panics() {
+        let (_producer, mut consumer) = link::<u64>(1, 64);
+        consumer.release_wiped(1);
     }
 
     #[test]
@@ -459,35 +682,105 @@ mod tests {
     }
 
     #[test]
-    fn bad_layouts_are_refused() {
-        let mut footprint = Footprint::default();
-        footprint.add_bytes(4096, 64);
-        let slab = vec![0u8; footprint.total() + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        let mut carver = Carver::new(&mut slab[offset..offset + footprint.total()]);
-        let bad_count = SlotLinkLayout {
+    fn the_first_claim_is_slot_zero() {
+        let (mut producer, mut consumer) = link::<u64>(4, 64);
+        assert!(send(&mut producer, b"a", 0));
+        assert_eq!(consumer.pop().unwrap().slot, 0);
+    }
+
+    #[test]
+    fn bad_params_are_refused() {
+        let mut region = Region::map(4096).unwrap();
+        let bad_count = SlotLinkParams {
             slot_count: 3,
             slot_size: 64,
         };
         assert!(matches!(
-            format::<u64>(&mut carver, &bad_count),
+            SlotLink::<u64>::footprint(&bad_count),
             Err(LinkError::DepthNotPowerOfTwo(3))
         ));
-        let bad_size = SlotLinkLayout {
-            slot_count: 2,
-            slot_size: 100,
-        };
         assert!(matches!(
-            format::<u64>(&mut carver, &bad_size),
-            Err(LinkError::BadSlotSize(100))
+            SlotLink::<u64>::new(region.bytes_mut(), &bad_count),
+            Err(LinkError::DepthNotPowerOfTwo(3))
         ));
-        let too_big = SlotLinkLayout {
+        for slot_size in [0, 100] {
+            let bad_size = SlotLinkParams {
+                slot_count: 2,
+                slot_size,
+            };
+            assert!(matches!(
+                SlotLink::<u64>::footprint(&bad_size),
+                Err(LinkError::BadSlotSize(size)) if size == slot_size
+            ));
+            assert!(matches!(
+                SlotLink::<u64>::new(region.bytes_mut(), &bad_size),
+                Err(LinkError::BadSlotSize(size)) if size == slot_size
+            ));
+        }
+        let too_big = SlotLinkParams {
             slot_count: 1024,
             slot_size: 4096,
         };
         assert!(matches!(
-            format::<u64>(&mut carver, &too_big),
-            Err(LinkError::Carve(_))
+            SlotLink::<u64>::new(region.bytes_mut(), &too_big),
+            Err(LinkError::Format(FormatError::TooSmall { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_footprint_is_both_rings_the_free_stack_and_the_slots() {
+        let params = SlotLinkParams {
+            slot_count: 4,
+            slot_size: 64,
+        };
+        let descriptors = Ring::<Received<u64>>::footprint(&RingParams { depth: 4 }).unwrap();
+        let returns = Ring::<u32>::footprint(&RingParams { depth: 4 }).unwrap();
+        // Each ring starts on a cache line; the slots start on the next one past the stack.
+        let returns_start = descriptors.next_multiple_of(CACHE_LINE);
+        let free_start = returns_start + returns;
+        let slots_start = (free_start + 4 * size_of::<u32>()).next_multiple_of(CACHE_LINE);
+        assert_eq!(
+            SlotLink::<u64>::footprint(&params).unwrap(),
+            slots_start + 4 * 64
+        );
+    }
+
+    #[test]
+    fn memory_of_exactly_the_footprint_fits_and_one_byte_short_is_refused() {
+        let params = SlotLinkParams {
+            slot_count: 2,
+            slot_size: 64,
+        };
+        let footprint = SlotLink::<u64>::footprint(&params).unwrap();
+        let mut region = Region::map(footprint).unwrap();
+        assert!(matches!(
+            SlotLink::<u64>::new(&mut region.bytes_mut()[..footprint - 1], &params),
+            Err(LinkError::Format(FormatError::TooSmall { needed, available }))
+                if needed == footprint && available == footprint - 1
+        ));
+        let (mut producer, mut consumer) =
+            SlotLink::<u64>::new(&mut region.bytes_mut()[..footprint], &params)
+                .unwrap()
+                .join();
+        // The last byte of the last slot is inside the memory.
+        assert!(send(&mut producer, b"a", 1));
+        assert!(send(&mut producer, &[7; 64], 2));
+        consumer.pop().unwrap();
+        let last = consumer.pop().unwrap();
+        assert_eq!((last.slot, consumer.payload(&last)), (1, &[7; 64][..]));
+    }
+
+    #[test]
+    fn memory_not_at_the_link_alignment_is_refused() {
+        let params = SlotLinkParams {
+            slot_count: 2,
+            slot_size: 64,
+        };
+        let mut region = Region::map(8192).unwrap();
+        assert!(matches!(
+            SlotLink::<u64>::new(&mut region.bytes_mut()[64..], &params),
+            Err(LinkError::Format(FormatError::Misaligned { alignment, .. }))
+                if alignment == SlotLink::<u64>::ALIGNMENT
         ));
     }
 

@@ -1,12 +1,12 @@
 //! What crosses between jet2's threads. Every message is `Copy` and fixed-size, so it fits
 //! a [`ring`](crate::link::ring) entry or a [`slot_link`](crate::link::slot_link)
-//! descriptor; variable-length data (a transaction, its forwarding policies) goes in the
-//! slot's bytes.
+//! descriptor; variable-length data (a transaction, its forwarding policies) and secrets
+//! (an identity's seed) go in the slot's bytes.
 //!
 //! | Link | Producer → consumer | Message |
 //! |---|---|---|
-//! | requests | ingress → sender | [`TxMeta`] descriptor; slot bytes laid out by [`write_request`] |
-//! | identities | admin → sender | [`IdentityChange`] |
+//! | requests | ingress → sender | [`TxMeta`] descriptor; the transaction at the slot's start, policies by [`write_policies`] |
+//! | identities | admin → sender | [`IdentityChange`] descriptor; the seed ([`IDENTITY_SEED_BYTES`]) at the slot's start, released wiped |
 //! | traces | sender → trace forwarder (tokio) | [`TraceRecord`] |
 
 use {
@@ -52,61 +52,48 @@ pub struct TxMeta {
     pub policy_count: u8,
 }
 
-/// The request does not fit a request slot.
+/// More forwarding policies than a request slot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RequestTooLarge {
-    /// The wire transaction is longer than [`MAX_TRANSACTION_BYTES`].
-    #[error("transaction is {0} bytes; the most is {MAX_TRANSACTION_BYTES}")]
-    Transaction(usize),
-    /// More than [`MAX_FORWARDING_POLICIES`] forwarding policies.
-    #[error("{0} forwarding policies; the most is {MAX_FORWARDING_POLICIES}")]
-    Policies(usize),
+#[error("{count} forwarding policies; the most is {MAX_FORWARDING_POLICIES}")]
+pub struct TooManyPolicies {
+    /// How many were given.
+    pub count: usize,
 }
 
-/// Writes a request into a request slot: the wire transaction at the start, the policies at
-/// [`POLICIES_OFFSET`].
+/// Writes a request's forwarding policies into its request slot, at [`POLICIES_OFFSET`].
+/// The transaction is written at the slot's start by whoever decodes or copies it there,
+/// and must end by [`POLICIES_OFFSET`]: the slot is published with its length.
 ///
 /// # Arguments
 ///
 /// * `slot` - A claimed request slot, [`REQUEST_SLOT_SIZE`] bytes.
-/// * `wire_transaction` - The serialized transaction.
-/// * `policies` - Its forwarding policies.
-///
-/// # Returns
-///
-/// The length to publish the slot with: `wire_transaction.len()`.
+/// * `policies` - The transaction's forwarding policies.
 ///
 /// # Errors
 ///
-/// [`RequestTooLarge`] if either part does not fit; nothing is written.
+/// [`TooManyPolicies`] for more than [`MAX_FORWARDING_POLICIES`]; nothing is written.
 ///
 /// # Panics
 ///
 /// Panics if `slot` is shorter than [`REQUEST_SLOT_SIZE`].
-pub fn write_request(
-    slot: &mut [u8],
-    wire_transaction: &[u8],
-    policies: &[Pubkey],
-) -> Result<usize, RequestTooLarge> {
-    if wire_transaction.len() > MAX_TRANSACTION_BYTES {
-        return Err(RequestTooLarge::Transaction(wire_transaction.len()));
-    }
+pub fn write_policies(slot: &mut [u8], policies: &[Pubkey]) -> Result<(), TooManyPolicies> {
     if policies.len() > MAX_FORWARDING_POLICIES {
-        return Err(RequestTooLarge::Policies(policies.len()));
+        return Err(TooManyPolicies {
+            count: policies.len(),
+        });
     }
     assert!(
         slot.len() >= REQUEST_SLOT_SIZE as usize,
         "request slot too small"
     );
-    slot[..wire_transaction.len()].copy_from_slice(wire_transaction);
     for (index, policy) in policies.iter().enumerate() {
         let start = POLICIES_OFFSET + index * 32;
         slot[start..start + 32].copy_from_slice(policy.as_ref());
     }
-    Ok(wire_transaction.len())
+    Ok(())
 }
 
-/// Reads the forwarding policies [`write_request`] put in a request slot.
+/// Reads the forwarding policies [`write_policies`] put in a request slot.
 ///
 /// # Arguments
 ///
@@ -125,22 +112,21 @@ pub fn read_policies(slot: &[u8], policy_count: u8) -> impl Iterator<Item = Pubk
     })
 }
 
-/// A new identity for the sender's jetz client, from the admin thread.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Bytes of an identity's secret: the Ed25519 seed, the first 32 bytes of a Solana keypair.
+/// It is the whole payload of an identities slot.
+pub const IDENTITY_SEED_BYTES: usize = 32;
+
+/// A new identity for the sender's jetz client, from the admin thread: the descriptor of an
+/// identities slot.
+///
+/// The seed is not here but in the slot's bytes ([`IDENTITY_SEED_BYTES`] of them), so the
+/// admin writes it straight from the keypair and the sender reads it in place; no copy of
+/// it crosses between the threads, and the sender zeroes the slot with
+/// [`LinkConsumer::release_wiped`](crate::link::slot_link::LinkConsumer::release_wiped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityChange {
-    /// The Ed25519 secret seed: the first 32 bytes of a Solana keypair.
-    pub seed: [u8; 32],
     /// The identity's public key, for logs and metrics.
     pub pubkey: Pubkey,
-}
-
-impl std::fmt::Debug for IdentityChange {
-    // The seed is a secret: never print it.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IdentityChange")
-            .field("pubkey", &self.pubkey)
-            .finish_non_exhaustive()
-    }
 }
 
 /// What happened to one transaction sent to one leader, for the trace drains (Lewis or the
@@ -182,53 +168,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_round_trips_bytes_and_policies() {
+    fn policies_round_trip_and_leave_the_transaction_alone() {
         let mut slot = vec![0u8; REQUEST_SLOT_SIZE as usize];
+        slot[..MAX_TRANSACTION_BYTES].fill(7);
         let policies = [Pubkey::new_unique(), Pubkey::new_unique()];
-        let len = write_request(&mut slot, b"wire", &policies).unwrap();
-        assert_eq!(&slot[..len], b"wire");
+        write_policies(&mut slot, &policies).unwrap();
+        assert!(slot[..MAX_TRANSACTION_BYTES].iter().all(|&byte| byte == 7));
         let read: Vec<_> = read_policies(&slot, 2).collect();
         assert_eq!(read, policies);
     }
 
     #[test]
-    fn largest_transaction_and_most_policies_fit_and_one_more_does_not() {
+    fn most_policies_fit_and_one_more_does_not() {
         let mut slot = vec![0u8; REQUEST_SLOT_SIZE as usize];
         let policies = vec![Pubkey::new_unique(); MAX_FORWARDING_POLICIES];
-        let wire = vec![7u8; MAX_TRANSACTION_BYTES];
-        assert_eq!(
-            write_request(&mut slot, &wire, &policies),
-            Ok(MAX_TRANSACTION_BYTES)
-        );
+        assert_eq!(write_policies(&mut slot, &policies), Ok(()));
         assert_eq!(
             read_policies(&slot, MAX_FORWARDING_POLICIES as u8).count(),
             16
         );
 
-        let too_long = vec![7u8; MAX_TRANSACTION_BYTES + 1];
-        assert_eq!(
-            write_request(&mut slot, &too_long, &[]),
-            Err(RequestTooLarge::Transaction(MAX_TRANSACTION_BYTES + 1))
-        );
+        let mut untouched = vec![0u8; REQUEST_SLOT_SIZE as usize];
         let too_many = vec![Pubkey::new_unique(); MAX_FORWARDING_POLICIES + 1];
         assert_eq!(
-            write_request(&mut slot, b"x", &too_many),
-            Err(RequestTooLarge::Policies(MAX_FORWARDING_POLICIES + 1))
+            write_policies(&mut untouched, &too_many),
+            Err(TooManyPolicies {
+                count: MAX_FORWARDING_POLICIES + 1
+            })
         );
+        assert!(untouched.iter().all(|&byte| byte == 0), "nothing written");
+    }
+
+    #[test]
+    #[should_panic(expected = "request slot too small")]
+    fn a_slot_shorter_than_a_request_slot_panics() {
+        let mut slot = vec![0u8; REQUEST_SLOT_SIZE as usize - 1];
+        let _ = write_policies(&mut slot, &[]);
     }
 
     #[test]
     fn empty_policies_read_as_none() {
         let slot = vec![0u8; REQUEST_SLOT_SIZE as usize];
         assert_eq!(read_policies(&slot, 0).count(), 0);
-    }
-
-    #[test]
-    fn identity_change_debug_hides_the_seed() {
-        let change = IdentityChange {
-            seed: [0xAB; 32],
-            pubkey: Pubkey::default(),
-        };
-        assert!(!format!("{change:?}").contains("171"));
     }
 }

@@ -10,7 +10,7 @@
 //! The steps are always the same:
 //!
 //! 1. Write a [`Handler`] (or wrap a closure with [`jet_http::handler_fn`]).
-//! 2. Size the server's memory with a [`ServerLayout`] and reserve that many bytes, aligned.
+//! 2. Size the server's memory with a [`ServerParams`] and allocate a region that large, aligned.
 //! 3. Format the region with [`ServerMemory::format`].
 //! 4. Bind a [`TcpListener`] yourself and hand it to [`Server::new`].
 //! 5. Call [`Server::run`] on the thread that should serve. It returns once a
@@ -19,7 +19,7 @@
 
 use {
     jet_http::{
-        Config, Handler, Request, ResponseWriter, Sent, Server, ServerLayout, ServerMemory,
+        Config, Handler, Request, ResponseWriter, Sent, Server, ServerMemory, ServerParams,
     },
     std::{error::Error, io::Write, net::TcpListener},
 };
@@ -83,15 +83,16 @@ impl Handler for ExampleHandler {
     }
 }
 
-/// Reserves `layout.footprint()` bytes aligned to [`ServerLayout::ALIGN`] and formats them.
+/// Allocates a region of `params.footprint()` bytes aligned to [`ServerParams::ALIGNMENT`] and
+/// formats it.
 ///
-/// A `Vec` stands in for wherever a real program keeps memory (a huge-page slab, a shared
-/// mapping, ...). The crate only needs the region to be aligned and to outlive the server.
+/// A `Vec` stands in for wherever a real program keeps memory (huge pages, a shared mapping,
+/// ...). The crate only needs the region to be aligned and to outlive the server.
 ///
 /// # Arguments
 ///
-/// * `slab` - Backing storage, grown here to fit; it must outlive the returned memory.
-/// * `layout` - How many connections, and how much buffer each.
+/// * `allocation` - Holds the region, grown here to fit; it must outlive the returned memory.
+/// * `params` - How many connections, and how much buffer each.
 ///
 /// # Returns
 ///
@@ -99,18 +100,18 @@ impl Handler for ExampleHandler {
 ///
 /// # Errors
 ///
-/// Returns an error if the layout is invalid or the region cannot be formatted.
+/// Returns an error if the params are invalid or the region cannot be formatted.
 fn format_memory<'a>(
-    slab: &'a mut Vec<u8>,
-    layout: &ServerLayout,
+    allocation: &'a mut Vec<u8>,
+    params: &ServerParams,
 ) -> Result<ServerMemory<'a>, Box<dyn Error>> {
-    let footprint = layout.footprint()?;
-    // Over-reserve by one alignment so an aligned start always exists inside the slab.
-    slab.resize(footprint + ServerLayout::ALIGN, 0);
-    let offset = slab.as_ptr().align_offset(ServerLayout::ALIGN);
+    let footprint = params.footprint()?;
+    // Allocate one alignment more so an aligned start always exists inside the allocation.
+    allocation.resize(footprint + ServerParams::ALIGNMENT, 0);
+    let offset = allocation.as_ptr().align_offset(ServerParams::ALIGNMENT);
     Ok(ServerMemory::format(
-        &mut slab[offset..offset + footprint],
-        layout,
+        &mut allocation[offset..offset + footprint],
+        params,
     )?)
 }
 
@@ -120,19 +121,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| DEFAULT_ADDRESS.to_owned());
 
     // 64 clients at once, 32 KiB each: 16 KiB for the request, 16 KiB for the response.
-    let layout = ServerLayout {
+    let params = ServerParams {
         max_connections: 64,
         connection_scratch_bytes: 32 * 1024,
     };
-    let mut slab = Vec::new();
-    let memory = format_memory(&mut slab, &layout)?;
+    let mut allocation = Vec::new();
+    let memory = format_memory(&mut allocation, &params)?;
 
     // The caller binds the socket, so it picks the address and any socket options.
     let listener = TcpListener::bind(&address)?;
     println!("listening on http://{}", listener.local_addr()?);
 
     // `Config::default()` limits heads to 4 KiB and bodies to 12 KiB, which fits the
-    // layout's 16 KiB receive buffer; `Server::new` refuses a config that does not fit.
+    // params' 16 KiB receive buffer; `Server::new` refuses a config that does not fit.
     let server = Server::new(
         listener,
         Config::default(),
@@ -168,12 +169,12 @@ mod tests {
     ///
     /// * `check` - Given the server's address; runs while the server serves.
     fn with_server(check: impl FnOnce(SocketAddr)) {
-        let layout = ServerLayout {
+        let params = ServerParams {
             max_connections: 4,
             connection_scratch_bytes: 32 * 1024,
         };
-        let mut slab = Vec::new();
-        let memory = format_memory(&mut slab, &layout).unwrap();
+        let mut allocation = Vec::new();
+        let memory = format_memory(&mut allocation, &params).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = Server::new(

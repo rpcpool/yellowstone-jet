@@ -4,7 +4,7 @@ mod common;
 
 use {
     common::{TEST_LAYOUT, TestServer, pattern, server_memory},
-    jet_http::{Config, ConfigError, Server, ServerError, ServerLayout, handler_fn},
+    jet_http::{Config, ConfigError, Server, ServerError, ServerParams, handler_fn},
     std::{
         io::{BufRead, Read, Write},
         net::TcpListener,
@@ -381,7 +381,7 @@ fn a_busy_pipeline_does_not_starve_another_client() {
 fn connection_beyond_max_connections_is_closed_without_a_response() {
     let server = TestServer::start_with(
         config(),
-        &ServerLayout {
+        &ServerParams {
             max_connections: 2,
             ..TEST_LAYOUT
         },
@@ -479,14 +479,14 @@ fn zero_drive_budget_is_refused_at_construction() {
 
 #[test]
 fn request_limits_larger_than_the_receive_buffer_are_refused_at_construction() {
-    let layout = ServerLayout {
+    let params = ServerParams {
         max_connections: 1,
         connection_scratch_bytes: 4096,
     };
     let result = Server::new(
         TcpListener::bind("127.0.0.1:0").unwrap(),
         config(),
-        server_memory(&layout),
+        server_memory(&params),
         common::Routes,
     );
     assert!(matches!(

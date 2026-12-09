@@ -42,7 +42,7 @@ const ACCEPT_BUDGET: usize = 64;
 /// # Examples
 ///
 /// ```ignore
-/// let memory = ServerMemory::format(region, &layout)?;
+/// let memory = ServerMemory::format(region, &params)?;
 /// let listener = std::net::TcpListener::bind(address)?;
 /// let server = Server::new(listener, Config::default(), memory, handler)?;
 /// let shutdown = server.shutdown_handle();
@@ -116,7 +116,7 @@ impl<'a, H: Handler> Server<'a, H> {
     ///
     /// # Errors
     ///
-    /// [`ServerError::Config`] if `config` does not work with `memory`'s layout,
+    /// [`ServerError::Config`] if `config` does not work with `memory`'s params,
     /// [`ServerError::Io`] if the listener could not be made non-blocking or registered, or
     /// the poller could not be created.
     pub fn new(
@@ -125,7 +125,7 @@ impl<'a, H: Handler> Server<'a, H> {
         memory: ServerMemory<'a>,
         handler: H,
     ) -> Result<Self, ServerError> {
-        config.validate(memory.layout())?;
+        config.validate(memory.params())?;
         let poll = Poll::new()?;
         // mio expects a non-blocking socket; a blocking `accept` would stall the loop.
         listener.set_nonblocking(true)?;

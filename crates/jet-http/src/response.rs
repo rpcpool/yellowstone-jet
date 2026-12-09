@@ -24,7 +24,7 @@ const TOO_LARGE_BODY: &[u8] = b"response too large for the send buffer";
 /// [`ResponseWriter::header`], then [`ResponseWriter::send`] writes the status and body.
 ///
 /// Everything is written in place, into the connection's send buffer
-/// ([`ServerLayout::send_bytes`](crate::ServerLayout::send_bytes)); nothing is allocated.
+/// ([`ServerParams::send_bytes`](crate::ServerParams::send_bytes)); nothing is allocated.
 /// The server adds `content-length` and `connection` itself. A response that does not fit is
 /// replaced by `500 response too large for the send buffer`; check
 /// [`ResponseWriter::body_capacity`] first when the body's size varies.
@@ -46,6 +46,8 @@ pub struct ResponseWriter<'a> {
     overflowed: bool,
     keep_alive: bool,
     include_body: bool,
+    /// Zero the request's bytes once it is answered: [`ResponseWriter::wipe_request`].
+    wipe_request: bool,
 }
 
 /// Proof that a response was written, returned by [`ResponseWriter::send`] and handed back
@@ -55,6 +57,8 @@ pub struct ResponseWriter<'a> {
 pub struct Sent<'a> {
     start: usize,
     end: usize,
+    /// The handler asked for the request's bytes to be zeroed.
+    wipe_request: bool,
     buffer: PhantomData<&'a mut [u8]>,
 }
 
@@ -67,6 +71,11 @@ impl Sent<'_> {
     /// Where the written response ends in the send buffer.
     pub(crate) const fn end(&self) -> usize {
         self.end
+    }
+
+    /// Whether the handler asked for the request's bytes to be zeroed.
+    pub(crate) const fn wipes_request(&self) -> bool {
+        self.wipe_request
     }
 }
 
@@ -87,7 +96,36 @@ impl<'a> ResponseWriter<'a> {
             overflowed: false,
             keep_alive,
             include_body,
+            wipe_request: false,
         }
+    }
+
+    /// Asks the server to zero the request's bytes (its head and body) in the connection's
+    /// receive buffer once this response is written, instead of leaving them there until
+    /// later requests overwrite them. Call it when a request carries a secret, such as a
+    /// private key. It costs a pass over the request's bytes, so requests that carry
+    /// nothing secret should not ask.
+    ///
+    /// It covers the receive buffer only: copies the handler made, and the kernel's socket
+    /// buffers, are not touched. Bytes the client pipelined after this request are kept for
+    /// the next one.
+    ///
+    /// # Returns
+    ///
+    /// The writer.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// fn handle<'r>(&mut self, request: &Request<'_>, response: ResponseWriter<'r>) -> Sent<'r> {
+    ///     let identity = load_keypair(request.body());
+    ///     response.wipe_request().send(200, b"")
+    /// }
+    /// ```
+    #[must_use = "the writer is consumed: send the response with the writer this returns"]
+    pub const fn wipe_request(mut self) -> Self {
+        self.wipe_request = true;
+        self
     }
 
     /// Adds a header. Calling it twice with the same name sends the header twice.
@@ -182,6 +220,7 @@ impl<'a> ResponseWriter<'a> {
         Sent {
             start,
             end: self.cursor,
+            wipe_request: self.wipe_request,
             buffer: PhantomData,
         }
     }

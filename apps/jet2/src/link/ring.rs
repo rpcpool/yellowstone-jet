@@ -1,5 +1,5 @@
 //! A bounded single-producer single-consumer ring of small `Copy` values, in memory the
-//! caller formatted. Ported from ztpu's `link/ring.zig`.
+//! plan formats. Ported from ztpu's `link/ring.zig`.
 //!
 //! ```text
 //!   produced  ── own cache line, written only by the producer
@@ -21,29 +21,30 @@
 //! value back, an empty one makes [`RingConsumer::pop`] return `None`. Threads busy-poll.
 //!
 //! ```
-//! use jet2::{carve::{Carver, Footprint, REGION_ALIGN}, link::ring::{self, RingLayout}};
+//! use jet2::{
+//!     link::ring::{Ring, RingParams},
+//!     mem::region::Region,
+//! };
 //!
-//! let layout = RingLayout { depth: 4 };
-//! let mut footprint = Footprint::default();
-//! layout.add_to::<u64>(&mut footprint);
-//! let mut slab = vec![0u8; footprint.total() + REGION_ALIGN];
-//! let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-//! let mut carver = Carver::new(&mut slab[offset..offset + footprint.total()]);
+//! let params = RingParams { depth: 4 };
+//! let mut region = Region::map(Ring::<u64>::footprint(&params)?)?;
+//! let ring = Ring::<u64>::new(region.bytes_mut(), &params)?;
 //!
-//! let (mut producer, mut consumer) = ring::format::<u64>(&mut carver, &layout).unwrap();
+//! let (mut producer, mut consumer) = ring.join();
 //! assert!(producer.push(7).is_ok());
 //! assert_eq!(consumer.pop(), Some(7));
 //! assert_eq!(consumer.pop(), None);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use {
     crate::{
-        carve::{Carver, Footprint},
         link::{CACHE_LINE, LinkError},
+        mem::layout::{Formatter, Layout, Placement},
     },
     std::{
         marker::PhantomData,
-        mem::{MaybeUninit, align_of, size_of},
+        mem::{MaybeUninit, align_of},
         ptr::NonNull,
         sync::atomic::{AtomicU64, Ordering},
     },
@@ -62,93 +63,160 @@ struct RingHeader {
     consumed: PaddedCounter,
 }
 
-/// How big a ring is.
+/// The sizes a ring is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RingLayout {
+pub struct RingParams {
     /// Entries the ring holds: a power of two, at least 1.
     pub depth: u32,
 }
 
-impl RingLayout {
-    /// Checks the depth.
-    ///
-    /// # Errors
-    ///
-    /// [`LinkError::DepthNotPowerOfTwo`] if `depth` is 0 or not a power of two.
-    pub const fn validate(&self) -> Result<(), LinkError> {
-        if !self.depth.is_power_of_two() {
-            return Err(LinkError::DepthNotPowerOfTwo(self.depth));
-        }
-        Ok(())
-    }
-
-    /// Adds this ring's pieces to `footprint`, in the order [`format()`] takes them.
-    ///
-    /// # Arguments
-    ///
-    /// * `footprint` - The running total for the region.
-    pub fn add_to<T>(&self, footprint: &mut Footprint) {
-        footprint
-            .add_bytes(size_of::<RingHeader>(), align_of::<RingHeader>())
-            .add_slice::<MaybeUninit<T>>(self.depth as usize);
-    }
+/// Where a ring's parts go inside its memory, from its start.
+#[derive(Debug, Clone, Copy)]
+struct RingPlacements {
+    /// The [`RingHeader`].
+    header: Placement,
+    /// `depth` entries.
+    entries: Placement,
 }
 
-/// Lays a ring out in the next pieces of `carver` and returns its two ends.
+/// Places a ring's parts. [`Ring::footprint`] and [`Ring::new`] both use it, so the size
+/// computed is the size formatted.
 ///
 /// # Arguments
 ///
-/// * `carver` - Hands out the ring's header and entries; sized with [`RingLayout::add_to`].
-/// * `layout` - The ring's depth.
+/// * `params` - The ring's depth.
 ///
 /// # Returns
 ///
-/// The producer and the consumer. Each may move to its own thread.
+/// The layout of the ring's parts (its footprint and alignment) and their placements.
 ///
 /// # Errors
 ///
-/// [`LinkError::DepthNotPowerOfTwo`], [`LinkError::EntryTooAligned`] if `T` needs more
-/// than a cache line, or [`LinkError::Carve`] if the region is too small.
-pub fn format<'a, T: Copy + 'a>(
-    carver: &mut Carver<'a>,
-    layout: &RingLayout,
-) -> Result<(RingProducer<'a, T>, RingConsumer<'a, T>), LinkError> {
-    layout.validate()?;
+/// [`LinkError::DepthNotPowerOfTwo`], [`LinkError::EntryTooAligned`] if `T` needs more than
+/// a cache line, or [`LinkError::Layout`] if the size overflows `usize`.
+fn place_ring<T>(params: RingParams) -> Result<(Layout, RingPlacements), LinkError> {
+    if !params.depth.is_power_of_two() {
+        return Err(LinkError::DepthNotPowerOfTwo(params.depth));
+    }
     if align_of::<T>() > CACHE_LINE {
         return Err(LinkError::EntryTooAligned(align_of::<T>()));
     }
-    let header_bytes = carver.take_bytes(size_of::<RingHeader>(), align_of::<RingHeader>())?;
-    let header = header_bytes.as_mut_ptr().cast::<RingHeader>();
-    // SAFETY: `header_bytes` is exactly one `RingHeader`, aligned for it, and borrowed
-    // exclusively for `'a`.
-    unsafe {
-        header.write(RingHeader {
-            produced: PaddedCounter(AtomicU64::new(0)),
-            consumed: PaddedCounter(AtomicU64::new(0)),
-        });
+    let mut layout = Layout::new();
+    let header = layout.place_array::<RingHeader>(1)?;
+    let entries = layout.place_array::<MaybeUninit<T>>(params.depth as usize)?;
+    Ok((layout, RingPlacements { header, entries }))
+}
+
+/// A formatted ring: empty, not joined yet. Holds the borrow of its memory until
+/// [`Ring::join`] hands it to the two ends.
+///
+/// # Examples
+///
+/// ```ignore
+/// let ring = Ring::<IdentityChange>::new(mem, &RingParams { depth: 4 })?;
+/// let (identities_out, identities_in) = ring.join();
+/// identities_out.push(change)?;
+/// ```
+pub struct Ring<'a, T> {
+    header: NonNull<RingHeader>,
+    entries: NonNull<MaybeUninit<T>>,
+    depth: u64,
+    region: PhantomData<&'a mut [u8]>,
+}
+
+// SAFETY: a formatted ring owns its memory's borrow exclusively; moving it moves that
+// ownership, and the values it will carry may move with it.
+unsafe impl<T: Send> Send for Ring<'_, T> {}
+
+impl<'a, T: Copy + 'a> Ring<'a, T> {
+    /// The alignment a ring's memory must start at: a cache line, as its counters are.
+    pub const ALIGNMENT: usize = CACHE_LINE;
+
+    /// The bytes a ring of `params` needs, from its start at [`Ring::ALIGNMENT`].
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The ring's depth.
+    ///
+    /// # Returns
+    ///
+    /// The ring's footprint: its counters, then `depth` entries of `T`.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::DepthNotPowerOfTwo`] if `depth` is 0 or not a power of two,
+    /// [`LinkError::EntryTooAligned`] if `T` needs more than a cache line, or
+    /// [`LinkError::Layout`] if the size overflows `usize`.
+    pub fn footprint(params: &RingParams) -> Result<usize, LinkError> {
+        Ok(place_ring::<T>(*params)?.0.footprint())
     }
-    let entries = carver.take_slice::<MaybeUninit<T>>(layout.depth as usize, MaybeUninit::uninit())?;
-    let header = NonNull::new(header).ok_or(LinkError::NullRegion)?;
-    let entries = NonNull::new(entries.as_mut_ptr()).ok_or(LinkError::NullRegion)?;
-    let depth = u64::from(layout.depth);
-    Ok((
-        RingProducer {
+
+    /// Formats a ring in `mem`: both counters at 0, so the ring is empty.
+    ///
+    /// # Arguments
+    ///
+    /// * `mem` - At least [`Ring::footprint`]`(params)` bytes, starting at a multiple of
+    ///   [`Ring::ALIGNMENT`]. Its contents do not matter.
+    /// * `params` - The ring's depth.
+    ///
+    /// # Returns
+    ///
+    /// The formatted ring; [`Ring::join`] it to get its two ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ring::footprint`], plus [`LinkError::Format`] if `mem` is too small or
+    /// misaligned. Nothing is written on an error.
+    pub fn new(mem: &'a mut [u8], params: &RingParams) -> Result<Self, LinkError> {
+        let (layout, placements) = place_ring::<T>(*params)?;
+        let mut formatter = Formatter::new(mem, &layout)?;
+        let header = NonNull::from(formatter.bytes(placements.header)?).cast::<RingHeader>();
+        // SAFETY: the placement is exactly one `RingHeader`, at its alignment (the memory
+        // starts at the layout's largest alignment, which `Formatter::new` checked), and
+        // borrowed exclusively for `'a`.
+        unsafe {
+            header.write(RingHeader {
+                produced: PaddedCounter(AtomicU64::new(0)),
+                consumed: PaddedCounter(AtomicU64::new(0)),
+            });
+        }
+        let entries =
+            formatter.array::<MaybeUninit<T>>(placements.entries, MaybeUninit::uninit())?;
+        Ok(Self {
             header,
-            entries,
-            depth,
-            produced: 0,
-            consumed_cache: 0,
+            entries: NonNull::from(entries).cast(),
+            depth: u64::from(params.depth),
             region: PhantomData,
-        },
-        RingConsumer {
-            header,
-            entries,
-            depth,
-            consumed: 0,
-            produced_cache: 0,
-            region: PhantomData,
-        },
-    ))
+        })
+    }
+
+    /// Joins the ring: turns it into its producer and its consumer.
+    ///
+    /// Consumes the ring, so each end exists exactly once.
+    ///
+    /// # Returns
+    ///
+    /// The producer and the consumer. Each may move to its own thread.
+    pub const fn join(self) -> (RingProducer<'a, T>, RingConsumer<'a, T>) {
+        (
+            RingProducer {
+                header: self.header,
+                entries: self.entries,
+                depth: self.depth,
+                produced: 0,
+                consumed_cache: 0,
+                region: PhantomData,
+            },
+            RingConsumer {
+                header: self.header,
+                entries: self.entries,
+                depth: self.depth,
+                consumed: 0,
+                produced_cache: 0,
+                region: PhantomData,
+            },
+        )
+    }
 }
 
 /// The pushing end of a ring. Owned by one thread at a time.
@@ -195,7 +263,12 @@ impl<T: Copy> RingProducer<'_, T> {
         let index = (self.produced & (self.depth - 1)) as usize;
         // SAFETY: `index < depth`; the consumer is done with this entry (it consumed past
         // it, per the `Acquire` load above), so the producer has it exclusively.
-        unsafe { self.entries.as_ptr().add(index).write(MaybeUninit::new(value)) };
+        unsafe {
+            self.entries
+                .as_ptr()
+                .add(index)
+                .write(MaybeUninit::new(value))
+        };
         self.produced += 1;
         // SAFETY: as above. `Release` publishes the entry written just before.
         unsafe { self.header.as_ref() }
@@ -229,30 +302,6 @@ impl<T: Copy> RingConsumer<'_, T> {
     ///
     /// The value, or `None` when the ring is empty.
     pub fn pop(&mut self) -> Option<T> {
-        self.pop_entry(false)
-    }
-
-    /// Pops the oldest value, if any, and zeroes its entry before handing it back to the
-    /// producer: for values that must not stay in the ring's memory, such as secret keys.
-    /// The returned copy is the caller's to wipe.
-    ///
-    /// # Returns
-    ///
-    /// The value, or `None` when the ring is empty.
-    pub fn pop_wiped(&mut self) -> Option<T> {
-        self.pop_entry(true)
-    }
-
-    /// [`RingConsumer::pop`], zeroing the entry first when `wipe` is set.
-    ///
-    /// # Arguments
-    ///
-    /// * `wipe` - Zero the entry after reading it.
-    ///
-    /// # Returns
-    ///
-    /// The value, or `None` when the ring is empty.
-    fn pop_entry(&mut self, wipe: bool) -> Option<T> {
         if self.consumed == self.produced_cache {
             // SAFETY: the header lives for `'a`; `produced` is only read here.
             self.produced_cache = unsafe { self.header.as_ref() }
@@ -266,14 +315,7 @@ impl<T: Copy> RingConsumer<'_, T> {
         let index = (self.consumed & (self.depth - 1)) as usize;
         // SAFETY: `index < depth`, and the producer published this entry before its
         // `Release` store that the `Acquire` load above observed.
-        let entry = unsafe { self.entries.as_ptr().add(index) };
-        // SAFETY: as above.
-        let value = unsafe { entry.read().assume_init() };
-        if wipe {
-            // SAFETY: the entry is ours until the `Release` store below hands it back, and
-            // any bytes are a valid `MaybeUninit`. Volatile, so the wipe is not elided.
-            unsafe { entry.write_volatile(MaybeUninit::zeroed()) };
-        }
+        let value = unsafe { self.entries.as_ptr().add(index).read().assume_init() };
         self.consumed += 1;
         // SAFETY: as above. `Release` orders the read before the producer reuses the entry.
         unsafe { self.header.as_ref() }
@@ -284,76 +326,51 @@ impl<T: Copy> RingConsumer<'_, T> {
     }
 }
 
+/// A ring of `depth` `T`s formatted in a region of exactly its footprint, leaked for the
+/// test's life, and joined.
+///
+/// # Arguments
+///
+/// * `depth` - The ring's depth: a power of two.
+///
+/// # Returns
+///
+/// The ring's producer and consumer.
+///
+/// # Panics
+///
+/// Panics if `depth` is not a power of two or the region cannot be mapped.
+#[cfg(test)]
+pub(crate) fn leaked_ring<T: Copy + 'static>(
+    depth: u32,
+) -> (RingProducer<'static, T>, RingConsumer<'static, T>) {
+    let params = RingParams { depth };
+    let footprint = Ring::<T>::footprint(&params).unwrap();
+    let region = crate::mem::region::Region::map(footprint).unwrap().leak();
+    Ring::<T>::new(&mut region[..footprint], &params)
+        .unwrap()
+        .join()
+}
+
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::carve::{CarveError, REGION_ALIGN},
-        std::thread,
+        crate::mem::{layout::FormatError, region::Region},
+        std::{mem::size_of, thread},
     };
 
-    /// A region sized for one ring of `depth` `T`s, from a leaked `Vec`.
-    fn carver_for<T>(depth: u32) -> Carver<'static> {
-        let mut footprint = Footprint::default();
-        RingLayout { depth }.add_to::<T>(&mut footprint);
-        let len = footprint.total();
-        let slab = vec![0u8; len + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        Carver::new(&mut slab[offset..offset + len])
-    }
-
+    /// A joined ring of `depth` `T`s; see [`leaked_ring`].
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - The ring's depth: a power of two.
+    ///
+    /// # Returns
+    ///
+    /// The ring's producer and consumer.
     fn ring<T: Copy + 'static>(depth: u32) -> (RingProducer<'static, T>, RingConsumer<'static, T>) {
-        format(&mut carver_for::<T>(depth), &RingLayout { depth }).unwrap()
-    }
-
-    /// A ring of `depth` `[u8; 32]`s and its region, so a test can look at the entries.
-    fn ring_with_region(
-        depth: u32,
-    ) -> (
-        RingProducer<'static, [u8; 32]>,
-        RingConsumer<'static, [u8; 32]>,
-        &'static [u8],
-    ) {
-        let mut footprint = Footprint::default();
-        RingLayout { depth }.add_to::<[u8; 32]>(&mut footprint);
-        let len = footprint.total();
-        let slab = vec![0u8; len + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        let region = &mut slab[offset..offset + len];
-        // SAFETY (test only): the view is read after the ring's writes, on this thread.
-        let view = unsafe { std::slice::from_raw_parts(region.as_ptr(), len) };
-        let (producer, consumer) =
-            format(&mut Carver::new(region), &RingLayout { depth }).unwrap();
-        (producer, consumer, view)
-    }
-
-    /// Whether `needle` appears anywhere in `haystack`.
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|window| window == needle)
-    }
-
-    #[test]
-    fn pop_wiped_zeroes_the_entry_and_pop_leaves_it() {
-        let (mut producer, mut consumer, region) = ring_with_region(4);
-        let secret = [0xA5; 32];
-        let kept = [0x5A; 32];
-        producer.push(secret).unwrap();
-        producer.push(kept).unwrap();
-        assert_eq!(consumer.pop_wiped(), Some(secret));
-        assert!(!contains(region, &secret));
-        assert_eq!(consumer.pop(), Some(kept));
-        assert!(contains(region, &kept));
-        assert_eq!(consumer.pop_wiped(), None);
-    }
-
-    #[test]
-    fn a_wiped_entry_is_reused_by_the_producer() {
-        let (mut producer, mut consumer) = ring::<u32>(1);
-        producer.push(1).unwrap();
-        assert_eq!(producer.push(2), Err(2));
-        assert_eq!(consumer.pop_wiped(), Some(1));
-        producer.push(2).unwrap();
-        assert_eq!(consumer.pop_wiped(), Some(2));
+        leaked_ring(depth)
     }
 
     #[test]
@@ -404,25 +421,81 @@ mod tests {
     }
 
     #[test]
+    fn the_footprint_is_the_counters_then_the_entries() {
+        let footprint = Ring::<u64>::footprint(&RingParams { depth: 4 }).unwrap();
+        assert_eq!(footprint, size_of::<RingHeader>() + 4 * size_of::<u64>());
+        assert_eq!(size_of::<RingHeader>(), 2 * CACHE_LINE);
+    }
+
+    #[test]
     fn depth_not_a_power_of_two_is_refused() {
-        let mut carver = carver_for::<u8>(4);
+        for depth in [0, 3] {
+            let params = RingParams { depth };
+            assert!(matches!(
+                Ring::<u8>::footprint(&params),
+                Err(LinkError::DepthNotPowerOfTwo(d)) if d == depth
+            ));
+            let mut region = Region::map(4096).unwrap();
+            assert!(matches!(
+                Ring::<u8>::new(region.bytes_mut(), &params),
+                Err(LinkError::DepthNotPowerOfTwo(d)) if d == depth
+            ));
+        }
+    }
+
+    #[test]
+    fn an_entry_aligned_past_a_cache_line_is_refused() {
+        #[derive(Clone, Copy)]
+        #[repr(align(256))]
+        struct OverAligned;
+        let params = RingParams { depth: 1 };
         assert!(matches!(
-            format::<u8>(&mut carver, &RingLayout { depth: 3 }),
-            Err(LinkError::DepthNotPowerOfTwo(3))
-        ));
-        assert!(matches!(
-            format::<u8>(&mut carver, &RingLayout { depth: 0 }),
-            Err(LinkError::DepthNotPowerOfTwo(0))
+            Ring::<OverAligned>::footprint(&params),
+            Err(LinkError::EntryTooAligned(256))
         ));
     }
 
     #[test]
-    fn region_too_small_is_refused() {
-        let mut carver = carver_for::<u8>(4);
+    fn memory_of_exactly_the_footprint_fits_and_one_byte_short_is_refused() {
+        let params = RingParams { depth: 4 };
+        let footprint = Ring::<u64>::footprint(&params).unwrap();
+        let mut region = Region::map(footprint).unwrap();
         assert!(matches!(
-            format::<u64>(&mut carver, &RingLayout { depth: 1024 }),
-            Err(LinkError::Carve(CarveError::TooSmall { .. }))
+            Ring::<u64>::new(&mut region.bytes_mut()[..footprint - 1], &params),
+            Err(LinkError::Format(FormatError::TooSmall { needed, available }))
+                if needed == footprint && available == footprint - 1
         ));
+        let (mut producer, mut consumer) =
+            Ring::<u64>::new(&mut region.bytes_mut()[..footprint], &params)
+                .unwrap()
+                .join();
+        producer.push(5).unwrap();
+        assert_eq!(consumer.pop(), Some(5));
+    }
+
+    #[test]
+    fn memory_not_at_the_ring_alignment_is_refused() {
+        let params = RingParams { depth: 4 };
+        let mut region = Region::map(4096).unwrap();
+        assert!(matches!(
+            Ring::<u64>::new(&mut region.bytes_mut()[64..], &params),
+            Err(LinkError::Format(FormatError::Misaligned { alignment, .. }))
+                if alignment == Ring::<u64>::ALIGNMENT
+        ));
+    }
+
+    #[test]
+    fn new_formats_an_empty_ring_over_old_contents() {
+        let params = RingParams { depth: 2 };
+        let mut region = Region::map(4096).unwrap();
+        region.bytes_mut().fill(0xFF);
+        let (mut producer, mut consumer) = Ring::<u64>::new(region.bytes_mut(), &params)
+            .unwrap()
+            .join();
+        assert_eq!(consumer.pop(), None);
+        producer.push(1).unwrap();
+        producer.push(2).unwrap();
+        assert_eq!(producer.push(3), Err(3));
     }
 
     #[test]

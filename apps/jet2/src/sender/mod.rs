@@ -3,7 +3,7 @@
 //! to the next few distinct upcoming leaders only.
 //!
 //! ```ignore
-//! let tables = layout.format(&mut carver)?; // SenderLayout, sized with add_to
+//! let tables = SenderTables::new(mem, &params)?; // mem: its placement in the region
 //! let mut sender = Sender::new(&runtime, identity, tables, requests_in, identities_in,
 //!                              traces_out, deps)?;
 //! sender.run(&stop); // busy-polls until `stop` is set
@@ -13,20 +13,20 @@
 //!
 //! | Goal | Call |
 //! |---|---|
-//! | Size the thread's tables | [`SenderLayout::add_to`]`(&mut footprint)` |
-//! | Lay them out | [`SenderLayout::format`]`(&mut carver)` |
-//! | The connection slots jetz must give the client | [`SenderLayout::conns_per_client`] |
+//! | Size the thread's tables, to place them | [`SenderTables::footprint`]`(&params)`, at [`SenderTables::ALIGNMENT`] |
+//! | Format them | [`SenderTables::new`]`(mem, &params)` |
+//! | The connection slots jetz must give the client | [`SenderParams::conns_per_client`] |
 //! | Join jetz and get ready | [`Sender::new`] |
 //! | Run the thread, then route what is left on the link | [`Sender::run`]`(&stop)` |
 //!
 //! # Contract
 //!
-//! * **jetz is sized from the layout.** [`jetz::Config::conns_per_client`] must be
-//!   [`SenderLayout::conns_per_client`] and [`jetz::Config::payload_slots`] must be
-//!   [`SenderLayout::payload_slots`]; [`Sender::new`] panics otherwise.
+//! * **jetz is sized from the same params.** [`jetz::Config::conns_per_client`] must be
+//!   [`SenderParams::conns_per_client`] and [`jetz::Config::payload_slots`] must be
+//!   [`SenderParams::payload_slots`]; [`Sender::new`] panics otherwise.
 //! * **The window should cover the fanout.** A transaction goes to the leaders of the next
 //!   `fanout + 1` leader rounds, and only those with a ready connection get it: keep
-//!   [`SenderLayout::leader_window`] at least that many leaders (3 for the smart fanout).
+//!   [`SenderParams::leader_window`] at least that many leaders (3 for the smart fanout).
 //! * **Nothing waits.** A transaction with no ready connection or no free jetz payload
 //!   slot is dropped for that leader and counted
 //!   ([`metrics::transaction_dropped`]); a full trace
@@ -35,10 +35,12 @@
 //!   [`ClusterTpuInfo::latest_seen_slot`] changes, and [`window::REOPEN_DELAY`] after a
 //!   connection ended, so a leader whose connection dropped mid-slot is reopened within the
 //!   slot ([`window::ReplanSchedule`]).
-//! * **Set `stop` after the producer has stopped.** [`Sender::run`] routes every request
-//!   still on the link once it sees `stop`, then returns: stop and join the ingress
-//!   thread first. Requests published after that drain are not routed, and payloads
-//!   still in flight in jetz are not awaited (dropping the runtime drops them).
+//! * **Set `stop` after both producers have stopped.** [`Sender::run`] routes every
+//!   request still on the request link and wipes every identity change still on the
+//!   identity link (without applying it) once it sees `stop`, then returns: stop and join the ingress and admin
+//!   threads first, then set `stop` with [`Ordering::Release`]. Anything published after
+//!   that drain is neither routed nor wiped, and payloads still in flight in jetz are not
+//!   awaited (dropping the runtime drops them).
 //!
 //! Each pass of [`Sender::run`]: the window if a plan is due, connection events, one
 //! identity change, up to [`REQUEST_BATCH`] requests, then every completion.
@@ -47,14 +49,14 @@ pub mod window;
 
 use {
     crate::{
-        carve::{CarveError, Carver, Footprint},
         link::{
-            ring::{RingConsumer, RingProducer},
+            ring::RingProducer,
             slot_link::{LinkConsumer, Received},
         },
+        mem::layout::{FormatError, Formatter, Layout, LayoutError, Placement},
         messages::{
-            IdentityChange, MAX_FORWARDING_POLICIES, MAX_TRANSACTION_BYTES, TraceEvent,
-            TraceRecord, TxMeta, read_policies,
+            IDENTITY_SEED_BYTES, IdentityChange, MAX_FORWARDING_POLICIES, MAX_TRANSACTION_BYTES,
+            TraceEvent, TraceRecord, TxMeta, read_policies,
         },
         metrics::{self, DropReason, EndPhase, EndReason, PayloadOutcome},
     },
@@ -64,7 +66,7 @@ use {
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     std::{
-        mem::MaybeUninit,
+        mem::{MaybeUninit, align_of},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -85,7 +87,6 @@ use {
         util::CommitmentLevel,
     },
     yellowstone_jet_tpu_client::{config::TpuPortKind, prom as tpu_metrics},
-    zeroize::Zeroize,
 };
 
 /// Requests taken off the link per pass, so connection events and completions are read
@@ -208,25 +209,10 @@ impl PayloadInfo {
     }
 }
 
-/// How big the sender's tables are: sizes them in the shared region at startup, then lays
-/// them out for [`Sender::new`].
-///
-/// # Examples
-///
-/// ```ignore
-/// let layout = SenderLayout {
-///     dedup_capacity: 1 << 16,
-///     payload_slots: jetz_config.payload_slots,
-///     leader_window: 8,
-///     extra_destinations: extra_fanout.len() as u32,
-/// };
-/// jetz_config.conns_per_client = layout.conns_per_client();
-/// layout.add_to(&mut footprint);
-/// // ... once the region is allocated:
-/// let tables = layout.format(&mut carver)?;
-/// ```
+/// The sizes the sender's tables are built from. Also sizes jetz's client
+/// ([`SenderParams::conns_per_client`], [`SenderParams::payload_slots`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SenderLayout {
+pub struct SenderParams {
     /// Signatures remembered to drop duplicates within a slot: a power of two.
     pub dedup_capacity: u32,
     /// jetz payload slots: [`jetz::Config::payload_slots`].
@@ -238,7 +224,7 @@ pub struct SenderLayout {
     pub extra_destinations: u32,
 }
 
-impl SenderLayout {
+impl SenderParams {
     /// The connection slots the jetz client needs: one per window leader, one per extra
     /// destination. Set [`jetz::Config::conns_per_client`] to it.
     ///
@@ -248,76 +234,105 @@ impl SenderLayout {
     pub const fn conns_per_client(&self) -> u32 {
         self.leader_window + self.extra_destinations
     }
-
-    /// Adds the tables to `footprint`, in the order [`SenderLayout::format`] takes them.
-    ///
-    /// # Arguments
-    ///
-    /// * `footprint` - The running total for the region.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`SenderLayout::dedup_capacity`] is not a power of two.
-    pub fn add_to(&self, footprint: &mut Footprint) {
-        self.assert_valid();
-        let leader_window = self.leader_window as usize;
-        footprint
-            .add_slice::<DedupEntry>(self.dedup_capacity as usize)
-            .add_slice::<PayloadInfo>(self.payload_slots as usize)
-            .add_slice::<ConnEntry>(self.conns_per_client() as usize)
-            .add_slice::<UpcomingLeader>(leader_window)
-            .add_slice::<WindowAction>(leader_window);
-    }
-
-    /// Lays the tables out in the next pieces of `carver`.
-    ///
-    /// # Arguments
-    ///
-    /// * `carver` - Sized with [`SenderLayout::add_to`].
-    ///
-    /// # Returns
-    ///
-    /// The tables, to pass to [`Sender::new`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Carver::take_slice`]: the region is too small or misaligned.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`SenderLayout::dedup_capacity`] is not a power of two.
-    pub fn format<'a>(&self, carver: &mut Carver<'a>) -> Result<SenderTables<'a>, CarveError> {
-        self.assert_valid();
-        let leader_window = self.leader_window as usize;
-        Ok(SenderTables {
-            dedup: carver.take_slice(self.dedup_capacity as usize, DedupEntry::EMPTY)?,
-            payloads: carver.take_slice(self.payload_slots as usize, PayloadInfo::EMPTY)?,
-            conns: carver.take_slice(self.conns_per_client() as usize, ConnEntry::EMPTY)?,
-            upcoming: carver.take_slice(leader_window, UpcomingLeader::EMPTY)?,
-            actions: carver.take_slice(
-                leader_window,
-                WindowAction::Close {
-                    connection_index: 0,
-                },
-            )?,
-        })
-    }
-
-    /// Checks what neither [`Footprint`] nor [`Carver`] can.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`SenderLayout::dedup_capacity`] is not a power of two.
-    fn assert_valid(&self) {
-        assert!(
-            self.dedup_capacity.is_power_of_two(),
-            "dedup capacity {} is not a power of two",
-            self.dedup_capacity
-        );
-    }
 }
 
-/// The sender's tables, carved at startup by [`SenderLayout::format`].
+/// Why the sender's tables could not be placed or formatted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SenderTablesError {
+    /// The dedup table must have a power-of-two number of entries, so a signature's
+    /// prefix masks to an entry.
+    #[error("dedup capacity {0} is not a power of two")]
+    DedupCapacity(u32),
+    /// The footprint overflows `usize`.
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    /// The memory given to [`SenderTables::new`] is too small or misaligned.
+    #[error(transparent)]
+    Format(#[from] FormatError),
+}
+
+/// Where the sender's tables go inside their memory, from its start.
+#[derive(Debug, Clone, Copy)]
+struct SenderTablesPlacements {
+    /// `dedup_capacity` [`DedupEntry`]s.
+    dedup: Placement,
+    /// `payload_slots` [`PayloadInfo`]s.
+    payloads: Placement,
+    /// [`SenderParams::conns_per_client`] [`ConnEntry`]s.
+    conns: Placement,
+    /// `leader_window` [`UpcomingLeader`]s.
+    upcoming: Placement,
+    /// `leader_window` [`WindowAction`]s.
+    actions: Placement,
+}
+
+/// Places the sender's tables. [`SenderTables::footprint`] and [`SenderTables::new`] both
+/// use it, so the size computed is the size formatted.
+///
+/// # Arguments
+///
+/// * `params` - The tables' sizes.
+///
+/// # Returns
+///
+/// The layout of the tables (their footprint and alignment) and their placements.
+///
+/// # Errors
+///
+/// [`SenderTablesError::DedupCapacity`] if `dedup_capacity` is 0 or not a power of two;
+/// [`SenderTablesError::Layout`] if the size overflows `usize`.
+fn place_sender_tables(
+    params: SenderParams,
+) -> Result<(Layout, SenderTablesPlacements), SenderTablesError> {
+    if !params.dedup_capacity.is_power_of_two() {
+        return Err(SenderTablesError::DedupCapacity(params.dedup_capacity));
+    }
+    let leader_window = params.leader_window as usize;
+    let mut layout = Layout::new();
+    let placements = SenderTablesPlacements {
+        dedup: layout.place_array::<DedupEntry>(params.dedup_capacity as usize)?,
+        payloads: layout.place_array::<PayloadInfo>(params.payload_slots as usize)?,
+        conns: layout.place_array::<ConnEntry>(params.conns_per_client() as usize)?,
+        upcoming: layout.place_array::<UpcomingLeader>(leader_window)?,
+        actions: layout.place_array::<WindowAction>(leader_window)?,
+    };
+    Ok((layout, placements))
+}
+
+/// The larger of two alignments.
+///
+/// # Arguments
+///
+/// * `a` - One alignment.
+/// * `b` - The other.
+///
+/// # Returns
+///
+/// `a` or `b`, whichever is larger.
+const fn max_alignment(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+/// The sender's tables: the duplicate filter, one entry per jetz payload slot and per
+/// connection slot, and the window's leaders and plan. Formatted at startup by
+/// [`SenderTables::new`]; the sender thread is its only user, so the formatted tables are
+/// their own handle.
+///
+/// # Examples
+///
+/// ```ignore
+/// let params = SenderParams {
+///     dedup_capacity: 1 << 16,
+///     payload_slots: jetz_config.payload_slots,
+///     leader_window: 8,
+///     extra_destinations: extra_fanout.len() as u32,
+/// };
+/// jetz_config.conns_per_client = params.conns_per_client();
+/// let placement = layout.place(SenderTables::ALIGNMENT, SenderTables::footprint(&params)?)?;
+/// // ... once the region is mapped:
+/// let tables = SenderTables::new(formatter.bytes(placement)?, &params)?;
+/// let sender = Sender::new(&runtime, identity, tables, requests_in, identities_in, traces_out, deps)?;
+/// ```
 pub struct SenderTables<'a> {
     /// The duplicate filter, direct-mapped by signature.
     dedup: &'a mut [DedupEntry],
@@ -329,6 +344,69 @@ pub struct SenderTables<'a> {
     upcoming: &'a mut [UpcomingLeader],
     /// The window plan's actions.
     actions: &'a mut [WindowAction],
+}
+
+impl<'a> SenderTables<'a> {
+    /// The alignment the tables' memory must start at: the largest of their entries'.
+    pub const ALIGNMENT: usize = max_alignment(
+        max_alignment(
+            max_alignment(align_of::<DedupEntry>(), align_of::<PayloadInfo>()),
+            max_alignment(align_of::<ConnEntry>(), align_of::<UpcomingLeader>()),
+        ),
+        align_of::<WindowAction>(),
+    );
+
+    /// The bytes the tables of `params` need, from their start at
+    /// [`SenderTables::ALIGNMENT`].
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The tables' sizes.
+    ///
+    /// # Returns
+    ///
+    /// The tables' footprint.
+    ///
+    /// # Errors
+    ///
+    /// [`SenderTablesError::DedupCapacity`] if [`SenderParams::dedup_capacity`] is 0 or not
+    /// a power of two; [`SenderTablesError::Layout`] if the size overflows `usize`.
+    pub fn footprint(params: &SenderParams) -> Result<usize, SenderTablesError> {
+        Ok(place_sender_tables(*params)?.0.footprint())
+    }
+
+    /// Formats the tables in `mem`, every entry empty.
+    ///
+    /// # Arguments
+    ///
+    /// * `mem` - At least [`SenderTables::footprint`]`(params)` bytes, starting at a multiple
+    ///   of [`SenderTables::ALIGNMENT`]. Its contents do not matter.
+    /// * `params` - The tables' sizes.
+    ///
+    /// # Returns
+    ///
+    /// The tables, to pass to [`Sender::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SenderTables::footprint`], plus [`SenderTablesError::Format`] if `mem` is too
+    /// small or misaligned. Nothing is written on an error.
+    pub fn new(mem: &'a mut [u8], params: &SenderParams) -> Result<Self, SenderTablesError> {
+        let (layout, placements) = place_sender_tables(*params)?;
+        let mut formatter = Formatter::new(mem, &layout)?;
+        Ok(Self {
+            dedup: formatter.array(placements.dedup, DedupEntry::EMPTY)?,
+            payloads: formatter.array(placements.payloads, PayloadInfo::EMPTY)?,
+            conns: formatter.array(placements.conns, ConnEntry::EMPTY)?,
+            upcoming: formatter.array(placements.upcoming, UpcomingLeader::EMPTY)?,
+            actions: formatter.array(
+                placements.actions,
+                WindowAction::Close {
+                    connection_index: 0,
+                },
+            )?,
+        })
+    }
 }
 
 /// What the sender reads from the rest of jet.
@@ -360,8 +438,8 @@ pub struct SenderDeps {
 /// ```ignore
 /// std::thread::scope(|scope| {
 ///     scope.spawn(|| {
-///         let mut sender = Sender::new(&runtime, identity, memory.sender_tables,
-///             memory.requests_in, memory.identities_in, memory.traces_out, deps)?;
+///         let mut sender = Sender::new(&runtime, identity, formatted.sender_tables,
+///             requests_in, identities_in, traces_out, deps)?;
 ///         sender.run(&stop);
 ///     });
 /// });
@@ -372,7 +450,7 @@ pub struct Sender<'rt, 'a> {
     client: Option<Client<'rt>>,
     tables: SenderTables<'a>,
     requests: LinkConsumer<'a, TxMeta>,
-    identities: RingConsumer<'a, IdentityChange>,
+    identities: LinkConsumer<'a, IdentityChange>,
     traces: Option<RingProducer<'a, TraceRecord>>,
     deps: SenderDeps,
     /// [`ClusterTpuInfo::latest_seen_slot`], read at the start of each pass.
@@ -392,10 +470,10 @@ impl<'rt, 'a> Sender<'rt, 'a> {
     ///
     /// # Arguments
     ///
-    /// * `runtime` - jetz, started with [`SenderLayout::conns_per_client`] connections and
-    ///   [`SenderLayout::payload_slots`] payload slots per client.
+    /// * `runtime` - jetz, started with [`SenderParams::conns_per_client`] connections and
+    ///   [`SenderParams::payload_slots`] payload slots per client.
     /// * `identity` - The identity the connections present.
-    /// * `tables` - From [`SenderLayout::format`].
+    /// * `tables` - From [`SenderTables::new`].
     /// * `requests` - Validated transactions from the ingress thread.
     /// * `identities` - Identity changes from the admin thread.
     /// * `traces` - Where per-payload outcomes go; [`None`] without a trace drain.
@@ -419,7 +497,7 @@ impl<'rt, 'a> Sender<'rt, 'a> {
         identity: jetz::Identity,
         tables: SenderTables<'a>,
         requests: LinkConsumer<'a, TxMeta>,
-        identities: RingConsumer<'a, IdentityChange>,
+        identities: LinkConsumer<'a, IdentityChange>,
         traces: Option<RingProducer<'a, TraceRecord>>,
         deps: SenderDeps,
     ) -> Result<Self, jetz::JoinError> {
@@ -433,18 +511,18 @@ impl<'rt, 'a> Sender<'rt, 'a> {
         assert_eq!(
             tables.conns.len() - tables.upcoming.len(),
             deps.extra_fanout.len(),
-            "the layout's extra destinations must be extra_fanout's length"
+            "the tables' extra destinations must be extra_fanout's length"
         );
         let client = runtime.client(CLIENT_INDEX, identity)?;
         assert_eq!(
             tables.conns.len(),
             client.conn_slots() as usize,
-            "jetz's connection slots must be SenderLayout::conns_per_client"
+            "jetz's connection slots must be SenderParams::conns_per_client"
         );
         assert_eq!(
             tables.payloads.len(),
             client.payload_slots() as usize,
-            "jetz's payload slots must be SenderLayout::payload_slots"
+            "jetz's payload slots must be SenderParams::payload_slots"
         );
         // As jet's TPU driver does once its identity is applied.
         tpu_metrics::quic_set_identity(deps.identity_pubkey);
@@ -467,31 +545,34 @@ impl<'rt, 'a> Sender<'rt, 'a> {
     /// Runs the thread: busy-polls without sleeping until `stop` is set, then routes the
     /// requests still on the link and returns.
     ///
-    /// Set `stop` only after the ingress thread (the link's producer) has stopped: the
-    /// drain routes what is on the link when it starts, and a request published after it
-    /// ends is never routed. The drain does not give the slots it reads back to the
+    /// Set `stop` only after the ingress and admin threads (the producers of the request
+    /// link and the identity link) have stopped: the drains read what is on the links
+    /// when they start, and anything published after they end is never routed or wiped. The request drain does not give the slots it reads back to the
     /// producer, so it ends after at most the link's slot count of requests even if the
     /// producer keeps publishing. It reads the completions already waiting as it goes, so
     /// jetz's payload slots are reused, but payloads still in flight in jetz are not
-    /// awaited; jetz drops them when it stops.
+    /// awaited; jetz drops them when it stops. Identity changes still pending are never
+    /// applied; their slots are released wiped.
     ///
     /// # Arguments
     ///
-    /// * `stop` - Set it from another thread once the producer has stopped.
+    /// * `stop` - Set it from another thread, with [`Ordering::Release`], once both
+    ///   producers have stopped.
     ///
     /// # Panics
     ///
     /// Panics if called again after it returned: the drained slots were never given back.
     pub fn run(&mut self, stop: &AtomicBool) {
         assert!(!self.finished, "Sender::run cannot run twice");
-        // Relaxed: the flag publishes no data, it only ends the loop. The requests the
-        // producer published before it stopped are made visible by the link itself.
-        while !stop.load(Ordering::Relaxed) {
+        // Acquire: pairs with the Release store made after ingress and admin were joined,
+        // so every request and identity change they published is visible to the drains.
+        while !stop.load(Ordering::Acquire) {
             self.run_pass();
         }
         self.finished = true;
         let drained = self.drain_requests();
-        tracing::info!(drained, "sender stopped");
+        let identities_wiped = wipe_identity_changes(&mut self.identities);
+        tracing::info!(drained, identities_wiped, "sender stopped");
     }
 
     /// One pass of the loop: window, events, identity, a batch of requests, completions.
@@ -635,13 +716,20 @@ impl<'rt, 'a> Sender<'rt, 'a> {
     /// Switches jetz to the next pending identity, if any. jetz reconnects every
     /// connection in place; their entries stay as they are.
     fn apply_identity_change(&mut self) {
-        // Wiped: the seed must not stay in the ring's memory.
-        let Some(mut change) = self.identities.pop_wiped() else {
+        let Some(received) = self.identities.pop() else {
             return;
         };
-        // `Identity` zeroes its copy of the seed when jetz is done with it.
-        let identity = jetz::Identity::Seed(change.seed);
-        change.seed.zeroize();
+        let change = received.meta;
+        // Read in place: the only copy of the seed made here is the one jetz takes, and
+        // `Identity` zeroes it when jetz is done with it.
+        let seed: &[u8; IDENTITY_SEED_BYTES] = self
+            .identities
+            .payload(&received)
+            .try_into()
+            .expect("the admin publishes exactly one seed per identity slot");
+        let identity = jetz::Identity::Seed(*seed);
+        // The seed must not stay in the link's memory.
+        self.identities.release_wiped(received.slot);
         // jetz allows one `Client` per client index: drop ours before joining again.
         self.client = None;
         match self.runtime.client(CLIENT_INDEX, identity) {
@@ -793,7 +881,7 @@ impl<'rt, 'a> Sender<'rt, 'a> {
                 Outcome::Acked => &self.deps.activity.sent_activity,
                 // `ConnBusy` is jet's `RateLimited` (a full per-leader queue), which jet
                 // counts as a failure.
-                Outcome::Stopped | Outcome::ConnLost | Outcome::Rejected | Outcome::ConnBusy => {
+                Outcome::Stopped | Outcome::ConnLost | Outcome::Rejected | Outcome::Drained => {
                     &self.deps.activity.failed_activity
                 }
             };
@@ -831,6 +919,26 @@ impl<'rt, 'a> Sender<'rt, 'a> {
 /// The next request, or [`None`] once the link is empty.
 fn pop_unreleased<M: Copy>(requests: &mut LinkConsumer<'_, M>) -> Option<Received<M>> {
     requests.pop()
+}
+
+/// Takes every identity change still on the link at shutdown and releases its slot
+/// wiped, without applying it: reconnecting jetz while the thread stops would be
+/// pointless.
+///
+/// # Arguments
+///
+/// * `identities` - The identity link; its producer, the admin thread, has stopped.
+///
+/// # Returns
+///
+/// How many identity changes were wiped.
+fn wipe_identity_changes(identities: &mut LinkConsumer<'_, IdentityChange>) -> usize {
+    let mut wiped = 0;
+    while let Some(received) = identities.pop() {
+        identities.release_wiped(received.slot);
+        wiped += 1;
+    }
+    wiped
 }
 
 /// Asks jetz to carry out one window action, and records it in the table when jetz
@@ -993,7 +1101,8 @@ fn record_signature(dedup: &mut [DedupEntry], signature: &Signature, slot: Slot)
     let bytes = signature.as_array();
     let mut prefix = [0u8; 8];
     prefix.copy_from_slice(&bytes[..8]);
-    // The length is a power of two (`SenderLayout::assert_valid`): the mask is a modulo.
+    // The length is a power of two (`SenderTables::new` refuses any other): the mask is a
+    // modulo.
     let entry_index = u64::from_le_bytes(prefix) as usize & (dedup.len() - 1);
     let entry = &mut dedup[entry_index];
     if entry.slot == slot && entry.signature == *bytes {
@@ -1110,7 +1219,7 @@ const fn completion_kind(outcome: Outcome) -> (PayloadOutcome, TraceEvent) {
         Outcome::Stopped => (PayloadOutcome::Stopped, TraceEvent::Stopped),
         Outcome::ConnLost => (PayloadOutcome::ConnLost, TraceEvent::ConnLost),
         Outcome::Rejected => (PayloadOutcome::Rejected, TraceEvent::Rejected),
-        Outcome::ConnBusy => (PayloadOutcome::ConnBusy, TraceEvent::ConnBusy),
+        Outcome::Drained => (PayloadOutcome::ConnBusy, TraceEvent::ConnBusy),
     }
 }
 
@@ -1139,17 +1248,11 @@ const fn end_reason(reason: jetz::EndReason) -> EndReason {
 mod tests {
     use {
         super::*,
-        crate::carve::REGION_ALIGN,
+        crate::mem::region::Region,
         std::{cell::Cell, collections::HashMap, net::SocketAddr},
     };
 
-    fn region(len: usize) -> &'static mut [u8] {
-        let slab = vec![0u8; len + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        &mut slab[offset..offset + len]
-    }
-
-    const LAYOUT: SenderLayout = SenderLayout {
+    const PARAMS: SenderParams = SenderParams {
         dedup_capacity: 64,
         payload_slots: 16,
         leader_window: 10,
@@ -1167,14 +1270,20 @@ mod tests {
         Signature::from(bytes)
     }
 
-    // Layout
+    // Tables
 
     #[test]
-    fn footprint_is_exactly_what_format_carves() {
-        let mut footprint = Footprint::default();
-        LAYOUT.add_to(&mut footprint);
-        let total = footprint.total();
-        let tables = LAYOUT.format(&mut Carver::new(region(total))).unwrap();
+    fn the_footprint_is_exactly_what_new_formats() {
+        let footprint = SenderTables::footprint(&PARAMS).unwrap();
+        let mut region = Region::map(footprint).unwrap();
+        assert!(matches!(
+            SenderTables::new(&mut region.bytes_mut()[..footprint - 1], &PARAMS),
+            Err(SenderTablesError::Format(FormatError::TooSmall { needed, available }))
+                if needed == footprint && available == footprint - 1
+        ));
+        // Old contents do not matter: every entry starts empty.
+        region.bytes_mut().fill(0xFF);
+        let tables = SenderTables::new(&mut region.bytes_mut()[..footprint], &PARAMS).unwrap();
         assert_eq!(tables.dedup.len(), 64);
         assert_eq!(tables.payloads.len(), 16);
         assert_eq!(tables.conns.len(), 12);
@@ -1182,51 +1291,60 @@ mod tests {
         assert_eq!(tables.actions.len(), 10);
         assert!(tables.dedup.iter().all(|entry| *entry == DedupEntry::EMPTY));
         assert!(tables.conns.iter().all(|entry| *entry == ConnEntry::EMPTY));
+        // The last table ends at the footprint.
+        let end = tables.actions.as_ptr_range().end.addr();
+        assert_eq!(end - region.bytes().as_ptr().addr(), footprint);
+    }
+
+    #[test]
+    fn memory_not_at_the_tables_alignment_is_refused() {
+        let footprint = SenderTables::footprint(&PARAMS).unwrap();
+        let mut region = Region::map(footprint + SenderTables::ALIGNMENT).unwrap();
+        // One byte past an aligned start is misaligned for any alignment above 1.
+        const { assert!(SenderTables::ALIGNMENT > 1) };
         assert!(matches!(
-            LAYOUT.format(&mut Carver::new(region(total - 1))),
-            Err(CarveError::TooSmall { .. })
+            SenderTables::new(&mut region.bytes_mut()[1..], &PARAMS),
+            Err(SenderTablesError::Format(FormatError::Misaligned { alignment, .. }))
+                if alignment == SenderTables::ALIGNMENT
         ));
     }
 
     #[test]
     fn conns_per_client_counts_window_and_extras() {
-        assert_eq!(LAYOUT.conns_per_client(), 12);
+        assert_eq!(PARAMS.conns_per_client(), 12);
     }
 
     #[test]
-    fn empty_window_and_no_extras_still_lay_out() {
-        let layout = SenderLayout {
+    fn empty_window_and_no_extras_still_format() {
+        let params = SenderParams {
             dedup_capacity: 1,
             payload_slots: 1,
             leader_window: 0,
             extra_destinations: 0,
         };
-        let mut footprint = Footprint::default();
-        layout.add_to(&mut footprint);
-        let tables = layout
-            .format(&mut Carver::new(region(footprint.total().max(1))))
-            .unwrap();
+        let mut region = Region::map(SenderTables::footprint(&params).unwrap()).unwrap();
+        let tables = SenderTables::new(region.bytes_mut(), &params).unwrap();
         assert!(tables.conns.is_empty());
+        assert_eq!(tables.dedup.len(), 1);
     }
 
     #[test]
-    #[should_panic(expected = "dedup capacity 48 is not a power of two")]
-    fn dedup_capacity_not_a_power_of_two_panics_when_sizing() {
-        let layout = SenderLayout {
-            dedup_capacity: 48,
-            ..LAYOUT
-        };
-        layout.add_to(&mut Footprint::default());
-    }
-
-    #[test]
-    #[should_panic(expected = "dedup capacity 0 is not a power of two")]
-    fn zero_dedup_capacity_panics_when_formatting() {
-        let layout = SenderLayout {
-            dedup_capacity: 0,
-            ..LAYOUT
-        };
-        let _ = layout.format(&mut Carver::new(region(REGION_ALIGN)));
+    fn a_dedup_capacity_not_a_power_of_two_is_an_error_not_a_panic() {
+        for dedup_capacity in [0, 3, 48, 50_000] {
+            let params = SenderParams {
+                dedup_capacity,
+                ..PARAMS
+            };
+            assert_eq!(
+                SenderTables::footprint(&params),
+                Err(SenderTablesError::DedupCapacity(dedup_capacity))
+            );
+            let mut region = Region::map(4096).unwrap();
+            assert!(matches!(
+                SenderTables::new(region.bytes_mut(), &params),
+                Err(SenderTablesError::DedupCapacity(capacity)) if capacity == dedup_capacity
+            ));
+        }
     }
 
     // Dedup
@@ -1459,15 +1577,8 @@ mod tests {
 
     #[test]
     fn drain_ends_after_the_slot_count_even_if_the_producer_keeps_publishing() {
-        use crate::link::slot_link::{self, LinkProducer, SlotLinkLayout};
-        let layout = SlotLinkLayout {
-            slot_count: 4,
-            slot_size: 64,
-        };
-        let mut footprint = Footprint::default();
-        layout.add_to::<u64>(&mut footprint);
-        let mut carver = Carver::new(region(footprint.total()));
-        let (mut producer, mut consumer) = slot_link::format::<u64>(&mut carver, &layout).unwrap();
+        use crate::link::slot_link::{LinkProducer, leaked_slot_link};
+        let (mut producer, mut consumer) = leaked_slot_link::<u64>(4, 64);
         let publish = |producer: &mut LinkProducer<'_, u64>, meta: u64| {
             producer.claim().map(|slot| slot.publish(0, meta)).is_some()
         };
@@ -1498,16 +1609,51 @@ mod tests {
 
     #[test]
     fn drain_of_an_empty_link_routes_nothing() {
-        use crate::link::slot_link::{self, SlotLinkLayout};
-        let layout = SlotLinkLayout {
-            slot_count: 1,
+        let (_producer, mut consumer) = crate::link::slot_link::leaked_slot_link::<u64>(1, 64);
+        assert_eq!(pop_unreleased(&mut consumer), None);
+    }
+
+    #[test]
+    fn pending_identity_changes_are_wiped_from_the_link_at_shutdown() {
+        use crate::link::slot_link::{SlotLink, SlotLinkParams};
+        let params = SlotLinkParams {
+            slot_count: 4,
             slot_size: 64,
         };
-        let mut footprint = Footprint::default();
-        layout.add_to::<u64>(&mut footprint);
-        let mut carver = Carver::new(region(footprint.total()));
-        let (_producer, mut consumer) = slot_link::format::<u64>(&mut carver, &layout).unwrap();
-        assert_eq!(pop_unreleased(&mut consumer), None);
+        let region = Region::map(SlotLink::<IdentityChange>::footprint(&params).unwrap())
+            .unwrap()
+            .leak();
+        // SAFETY (test only): the view is read after the link's writes, on this thread.
+        let view = unsafe { std::slice::from_raw_parts(region.as_ptr(), region.len()) };
+        let (mut producer, mut consumer) = SlotLink::new(region, &params).unwrap().join();
+        let seeds = [
+            [0xA5; IDENTITY_SEED_BYTES],
+            [0x5A; IDENTITY_SEED_BYTES],
+            [0xC3; IDENTITY_SEED_BYTES],
+        ];
+        for (byte, seed) in (1..).zip(seeds) {
+            let mut slot = producer.claim().unwrap();
+            slot.buf_mut()[..IDENTITY_SEED_BYTES].copy_from_slice(&seed);
+            slot.publish(
+                IDENTITY_SEED_BYTES,
+                IdentityChange {
+                    pubkey: pubkey(byte),
+                },
+            );
+        }
+        let in_link = |seed: &[u8; IDENTITY_SEED_BYTES]| {
+            view.windows(seed.len()).any(|window| window == seed)
+        };
+        assert!(
+            seeds.iter().all(in_link),
+            "the seeds are in the link before"
+        );
+
+        assert_eq!(wipe_identity_changes(&mut consumer), seeds.len());
+        assert!(!seeds.iter().any(in_link), "no seed is left in the link");
+        assert_eq!(consumer.pop(), None);
+        // A link with nothing pending wipes nothing.
+        assert_eq!(wipe_identity_changes(&mut consumer), 0);
     }
 
     // Payloads, completions, connection ends
@@ -1540,13 +1686,8 @@ mod tests {
 
     #[test]
     fn full_trace_ring_drops_and_counts_the_record() {
-        use crate::link::ring::{self, RingLayout};
         metrics::init();
-        let layout = RingLayout { depth: 1 };
-        let mut footprint = Footprint::default();
-        layout.add_to::<TraceRecord>(&mut footprint);
-        let mut carver = Carver::new(region(footprint.total()));
-        let (producer, mut consumer) = ring::format::<TraceRecord>(&mut carver, &layout).unwrap();
+        let (producer, mut consumer) = crate::link::ring::leaked_ring::<TraceRecord>(1);
         let mut traces = Some(producer);
         let record = PayloadInfo::EMPTY.trace_record(TraceEvent::Acked);
         push_trace(&mut traces, record);
@@ -1566,13 +1707,8 @@ mod tests {
 
     #[test]
     fn payload_without_a_client_or_connection_is_dropped_as_not_ready() {
-        use crate::link::ring::{self, RingLayout};
         metrics::init();
-        let layout = RingLayout { depth: 4 };
-        let mut footprint = Footprint::default();
-        layout.add_to::<TraceRecord>(&mut footprint);
-        let mut carver = Carver::new(region(footprint.total()));
-        let (producer, mut consumer) = ring::format::<TraceRecord>(&mut carver, &layout).unwrap();
+        let (producer, mut consumer) = crate::link::ring::leaked_ring::<TraceRecord>(4);
         let mut traces = Some(producer);
         let mut payloads = [PayloadInfo::EMPTY; 2];
         let activity = TpuActivityTracker::default();
@@ -1630,7 +1766,7 @@ mod tests {
             (PayloadOutcome::Rejected, TraceEvent::Rejected)
         );
         assert_eq!(
-            completion_kind(Outcome::ConnBusy),
+            completion_kind(Outcome::Drained),
             (PayloadOutcome::ConnBusy, TraceEvent::ConnBusy)
         );
     }

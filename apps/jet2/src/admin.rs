@@ -2,17 +2,17 @@
 //! CLI works against jet2 unchanged.
 //!
 //! ```ignore
-//! let memory = ServerMemory::format(region, &admin::LAYOUT)?;
+//! let memory = ServerMemory::format(region, &admin::SERVER_PARAMS)?;
 //! let handler = AdminHandler::new(
 //!     AdminDeps {
-//!         identities,            // RingProducer<IdentityChange>, to the sender thread
+//!         identities,            // LinkProducer<IdentityChange>, to the sender thread
 //!         initial_identity: identity.pubkey(),
 //!         allowed_identity: config.identity.expected,
 //!         cluster_tpu_info,
 //!         min_tip_lamports,
 //!         activity,
 //!     },
-//!     response,                  // admin::RESPONSE_BYTES carved at startup
+//!     response,                  // admin::RESPONSE_BYTES, placed by the plan
 //! );
 //! let server = Server::new(listener, admin::server_config(), memory, handler)?;
 //! server.run()?;
@@ -37,8 +37,10 @@
 //!
 //! # Contract
 //!
-//! - **An identity change is a push on the identities ring.** When the ring is full (the
-//!   sender has not taken the last change yet) the call is refused with
+//! - **An identity change is a seed written into a slot of the identity link,** straight
+//!   from the keypair; the sender reads it in place and releases the slot wiped. When
+//!   every slot is taken (the sender has not taken the earlier changes yet) the call is
+//!   refused with
 //!   [`SERVER_BUSY`] and HTTP 503, and the identity stays what
 //!   it was. Otherwise `getIdentity` and `/health` see the new identity at once, before
 //!   the sender applies it.
@@ -48,8 +50,14 @@
 //!   `data`.
 //! - **Batches are refused** with jsonrpsee's "batches disabled" error (`-32005`); jet
 //!   answers them.
+//! - **Every request is wiped from the server's receive buffer once answered**
+//!   ([`ResponseWriter::wipe_request`]): `setIdentityFromBytes` carries the keypair as
+//!   text, and so can a notification, a malformed body or one with the wrong content type,
+//!   none of which reach the method. Admin traffic is rare, so zeroing a few hundred bytes
+//!   per request costs nothing that matters. Copies outside that buffer are the code's
+//!   own to wipe (see [`IdentityChange`]).
 //! - **Error messages longer than 1024 bytes are cut** (a long keypair path, say).
-//! - **`/metrics` must fit [`LAYOUT`]'s send buffer** (2 MiB); a bigger page is answered
+//! - **`/metrics` must fit [`SERVER_PARAMS`]'s send buffer** (2 MiB); a bigger page is answered
 //!   `500` by [`jet_http`].
 //! - **Allocation:** the handler allocates only inside the jet code it calls (reading a
 //!   keypair, generating one, the Prometheus text, an unhealthy status) and for a string
@@ -61,10 +69,10 @@ use {
             self, INVALID_PARAMS, INVALID_REQUEST, JsonBuf, METHOD_NOT_FOUND, PARSE_ERROR,
             SERVER_BUSY,
         },
-        link::ring::RingProducer,
-        messages::IdentityChange,
+        link::slot_link::LinkProducer,
+        messages::{IDENTITY_SEED_BYTES, IdentityChange},
     },
-    jet_http::{Config, Handler, Request, ResponseWriter, Sent, ServerLayout},
+    jet_http::{Config, Handler, Request, ResponseWriter, Sent, ServerParams},
     serde::{
         Deserialize, Deserializer,
         de::{IgnoredAny, SeqAccess, Visitor},
@@ -81,12 +89,13 @@ use {
     zeroize::Zeroize,
 };
 
-/// Bytes of the JSON-RPC response buffer the integration carves for [`AdminHandler::new`].
+/// Bytes of the JSON-RPC response buffer the plan places for [`AdminHandler::new`].
 pub const RESPONSE_BYTES: usize = 4096;
 
-/// Layout of the admin server's memory: few connections (a scraper and the CLI), buffers
-/// big enough for `/metrics`: 4 MiB each, half to receive and half (2 MiB) to send.
-pub const LAYOUT: ServerLayout = ServerLayout {
+/// The admin server's params (jet-http's [`ServerParams`]): few connections (a scraper and
+/// the CLI), buffers big enough for `/metrics`: 4 MiB each, half to receive and half (2 MiB)
+/// to send.
+pub const SERVER_PARAMS: ServerParams = ServerParams {
     max_connections: 16,
     connection_scratch_bytes: 4 << 20,
 };
@@ -153,11 +162,11 @@ const KEYPAIR_BYTES: usize = 64;
 const PUBKEY_BASE58_BYTES: usize = 44;
 
 /// The admin server's request limits: 8 KiB heads, 64 KiB bodies (a keypair as JSON is
-/// under 300 bytes, a keypair path under 4 KiB). Both fit [`LAYOUT`]'s receive buffer.
+/// under 300 bytes, a keypair path under 4 KiB). Both fit [`SERVER_PARAMS`]'s receive buffer.
 ///
 /// # Returns
 ///
-/// The [`Config`] to hand [`jet_http::Server::new`] with [`LAYOUT`].
+/// The [`Config`] to hand [`jet_http::Server::new`] with [`SERVER_PARAMS`].
 pub fn server_config() -> Config {
     Config {
         max_head_bytes: 8 * 1024,
@@ -169,7 +178,7 @@ pub fn server_config() -> Config {
 /// What the admin thread needs from the rest of jet2.
 pub struct AdminDeps<'a> {
     /// Where identity changes go, to the sender thread.
-    pub identities: RingProducer<'a, IdentityChange>,
+    pub identities: LinkProducer<'a, IdentityChange>,
     /// The identity the sender starts with: what `getIdentity` answers until a change.
     pub initial_identity: Pubkey,
     /// The only identity `setIdentity`/`setIdentityFromBytes` accept, and the one `/health`
@@ -204,8 +213,8 @@ impl<'a> AdminHandler<'a> {
     ///
     /// # Arguments
     ///
-    /// * `deps` - The ring to the sender, the identities and the shared state.
-    /// * `response` - At least [`RESPONSE_BYTES`] bytes, carved at startup; a JSON-RPC
+    /// * `deps` - The link to the sender, the identities and the shared state.
+    /// * `response` - At least [`RESPONSE_BYTES`] bytes, placed by the plan; a JSON-RPC
     ///   response longer than that is answered `500 response too large`.
     ///
     /// # Returns
@@ -312,6 +321,8 @@ impl<'a> AdminHandler<'a> {
 
 impl Handler for AdminHandler<'_> {
     fn handle<'r>(&mut self, request: &Request<'_>, response: ResponseWriter<'r>) -> Sent<'r> {
+        // Any request may carry a keypair, whether or not it reaches `setIdentityFromBytes`.
+        let response = response.wipe_request();
         // jet matches `/health` and `/metrics` with `Uri == &str`, on any method, in
         // middleware in front of jsonrpsee: the path exactly, and no query (an empty one
         // compares equal to none).
@@ -351,11 +362,11 @@ fn is_json(content_type: Option<&[u8]>) -> bool {
 }
 
 /// The admin state: what jet's `RpcServerImpl` holds, with the identity updater replaced
-/// by a ring to the sender and the identity last pushed on it.
+/// by a link to the sender and the identity last published on it.
 struct Admin<'a> {
     /// Where identity changes go.
-    identities: RingProducer<'a, IdentityChange>,
-    /// The identity last pushed on `identities` (or the initial one).
+    identities: LinkProducer<'a, IdentityChange>,
+    /// The identity last published on `identities` (or the initial one).
     current_identity: Pubkey,
     /// See [`AdminDeps::allowed_identity`].
     allowed_identity: Option<Pubkey>,
@@ -424,7 +435,7 @@ impl Admin<'_> {
     /// # Errors
     ///
     /// [`METHOD_NOT_FOUND`] for an unknown method, [`INVALID_PARAMS`] for parameters the
-    /// method refuses, [`SERVER_BUSY`] when the identities ring is full.
+    /// method refuses, [`SERVER_BUSY`] when every identity slot is taken.
     fn call(&mut self, method: &str, params: Params<'_>) -> Result<Reply, RpcError> {
         match method {
             "getLatestSlot" => Ok(Reply::Number(self.cluster_tpu_info.latest_seen_slot())),
@@ -454,7 +465,7 @@ impl Admin<'_> {
     /// # Errors
     ///
     /// [`INVALID_PARAMS`] for bad parameters, `require_tower`, an unreadable file or a
-    /// refused identity; [`SERVER_BUSY`] when the ring is full.
+    /// refused identity; [`SERVER_BUSY`] when every identity slot is taken.
     fn set_identity(&mut self, params: Params<'_>) -> Result<Reply, RpcError> {
         let (keypair_file, require_tower) = if params.is_object() {
             let named: SetIdentityNamed<'_> = params.parse()?;
@@ -492,8 +503,8 @@ impl Admin<'_> {
     /// # Errors
     ///
     /// [`INVALID_PARAMS`] for bad parameters, `require_tower`, a keypair of the wrong
-    /// length or whose halves do not match, or a refused identity; [`SERVER_BUSY`] when the
-    /// ring is full.
+    /// length or whose halves do not match, or a refused identity; [`SERVER_BUSY`] when
+    /// every identity slot is taken.
     fn set_identity_from_bytes(&mut self, params: Params<'_>) -> Result<Reply, RpcError> {
         let (keypair_bytes, require_tower) = if params.is_object() {
             let named: SetIdentityFromBytesNamed = params.parse()?;
@@ -528,7 +539,7 @@ impl Admin<'_> {
     ///
     /// # Errors
     ///
-    /// [`SERVER_BUSY`] when the ring is full.
+    /// [`SERVER_BUSY`] when every identity slot is taken.
     fn reset_identity(&mut self) -> Result<Reply, RpcError> {
         self.push_identity(&HardenedKeypair::new())?;
         Ok(Reply::Null)
@@ -572,7 +583,7 @@ impl Admin<'_> {
     /// # Errors
     ///
     /// [`INVALID_PARAMS`] (`invalid identity`) for an identity other than the allowed one;
-    /// [`SERVER_BUSY`] when the ring is full.
+    /// [`SERVER_BUSY`] when every identity slot is taken.
     fn set_keypair(&mut self, keypair: &HardenedKeypair) -> Result<Reply, RpcError> {
         if self
             .allowed_identity
@@ -588,7 +599,7 @@ impl Admin<'_> {
         Ok(Reply::Null)
     }
 
-    /// Hands a keypair to the sender and, once it is on the ring, makes it the current
+    /// Hands a keypair to the sender and, once it is on the link, makes it the current
     /// identity.
     ///
     /// # Arguments
@@ -597,26 +608,19 @@ impl Admin<'_> {
     ///
     /// # Errors
     ///
-    /// [`SERVER_BUSY`] when the ring is full; the current identity is unchanged.
+    /// [`SERVER_BUSY`] when every identity slot is taken; the current identity is
+    /// unchanged.
     fn push_identity(&mut self, keypair: &HardenedKeypair) -> Result<(), RpcError> {
-        let mut change = IdentityChange {
-            seed: *keypair.private_bytes(),
-            pubkey: keypair.pubkey(),
+        let Some(mut slot) = self.identities.claim() else {
+            return Err(RpcError::new(SERVER_BUSY, format_args!("{BUSY_MESSAGE}")));
         };
-        let pushed = self.identities.push(change);
-        // `push` copied the value: the sender pops the ring's entry with `pop_wiped`, which
-        // zeroes it; this copy is ours to wipe.
-        change.seed.zeroize();
-        match pushed {
-            Ok(()) => {
-                self.current_identity = change.pubkey;
-                Ok(())
-            }
-            Err(mut rejected) => {
-                rejected.seed.zeroize();
-                Err(RpcError::new(SERVER_BUSY, format_args!("{BUSY_MESSAGE}")))
-            }
-        }
+        // Straight from the keypair into the slot: no copy of the seed is left on this
+        // thread. The sender releases the slot wiped.
+        slot.buf_mut()[..IDENTITY_SEED_BYTES].copy_from_slice(keypair.private_bytes());
+        let pubkey = keypair.pubkey();
+        slot.publish(IDENTITY_SEED_BYTES, IdentityChange { pubkey });
+        self.current_identity = pubkey;
+        Ok(())
     }
 }
 
@@ -1172,8 +1176,8 @@ mod tests {
     use {
         super::*,
         crate::{
-            carve::{Carver, Footprint, REGION_ALIGN},
-            link::ring::{self, RingConsumer, RingLayout},
+            link::slot_link::{LinkConsumer, leaked_slot_link},
+            mem::region::Region,
         },
         jet_http::{Server, ServerMemory},
         serde_json::{Value, json},
@@ -1205,11 +1209,38 @@ mod tests {
 
     const JSON: Option<&str> = Some("application/json");
 
+    /// An identity change taken off the link, as the sender sees it.
+    struct Popped {
+        pubkey: Pubkey,
+        seed: [u8; IDENTITY_SEED_BYTES],
+    }
+
+    /// The sender's end of the identity link.
+    struct SenderEnd(LinkConsumer<'static, IdentityChange>);
+
+    impl SenderEnd {
+        /// Takes the next identity change as the sender does: reads the seed, then
+        /// releases the slot wiped.
+        ///
+        /// # Returns
+        ///
+        /// The change, or `None` when none is waiting.
+        fn pop(&mut self) -> Option<Popped> {
+            let received = self.0.pop()?;
+            let seed = self.0.payload(&received).try_into().unwrap();
+            self.0.release_wiped(received.slot);
+            Some(Popped {
+                pubkey: received.meta.pubkey,
+                seed,
+            })
+        }
+    }
+
     /// What a test server starts with.
     struct Fixture {
         initial_identity: Pubkey,
         allowed_identity: Option<Pubkey>,
-        ring_depth: u32,
+        identity_slots: u32,
         min_tip_lamports: Arc<MinTipLamports>,
         activity: Arc<TpuActivityTracker>,
     }
@@ -1219,7 +1250,7 @@ mod tests {
             Self {
                 initial_identity: Pubkey::new_unique(),
                 allowed_identity: None,
-                ring_depth: 4,
+                identity_slots: 4,
                 min_tip_lamports: Arc::new(MinTipLamports::new(INITIAL_MIN_TIP)),
                 activity: Arc::new(TpuActivityTracker::default()),
             }
@@ -1234,28 +1265,23 @@ mod tests {
     }
 
     /// Serves an [`AdminHandler`] built from `fixture` on a free port for the duration of
-    /// `check`, with [`LAYOUT`] and [`server_config`].
-    fn serve(
-        fixture: &Fixture,
-        check: impl FnOnce(SocketAddr, &mut RingConsumer<'_, IdentityChange>),
-    ) {
-        let ring_layout = RingLayout {
-            depth: fixture.ring_depth,
-        };
-        let mut footprint = Footprint::default();
-        ring_layout.add_to::<IdentityChange>(&mut footprint);
-        let mut ring_slab = vec![0u8; footprint.total() + REGION_ALIGN];
-        let offset = ring_slab.as_ptr().align_offset(REGION_ALIGN);
-        let mut carver = Carver::new(&mut ring_slab[offset..offset + footprint.total()]);
-        let (producer, mut consumer) =
-            ring::format::<IdentityChange>(&mut carver, &ring_layout).unwrap();
+    /// `check`, with [`SERVER_PARAMS`] and [`server_config`].
+    fn serve(fixture: &Fixture, check: impl FnOnce(SocketAddr, &mut SenderEnd)) {
+        serve_then_inspect(fixture, check, |_| {});
+    }
 
-        let server_footprint = LAYOUT.footprint().unwrap();
-        let mut server_slab = vec![0u8; server_footprint + ServerLayout::ALIGN];
-        let offset = server_slab.as_ptr().align_offset(ServerLayout::ALIGN);
-        let memory =
-            ServerMemory::format(&mut server_slab[offset..offset + server_footprint], &LAYOUT)
-                .unwrap();
+    /// [`serve`], then hands `inspect` the server's whole region once the server has
+    /// stopped: its connection buffers as the last requests left them.
+    fn serve_then_inspect(
+        fixture: &Fixture,
+        check: impl FnOnce(SocketAddr, &mut SenderEnd),
+        inspect: impl FnOnce(&[u8]),
+    ) {
+        let (producer, consumer) = leaked_slot_link::<IdentityChange>(fixture.identity_slots, 64);
+        let mut consumer = SenderEnd(consumer);
+
+        let mut server_region = Region::map(SERVER_PARAMS.footprint().unwrap()).unwrap();
+        let memory = ServerMemory::format(server_region.bytes_mut(), &SERVER_PARAMS).unwrap();
 
         let mut response = vec![0u8; RESPONSE_BYTES];
         let handler = AdminHandler::new(
@@ -1286,6 +1312,7 @@ mod tests {
                 std::panic::resume_unwind(panic);
             }
         });
+        inspect(server_region.bytes_mut());
     }
 
     /// jet's identity updater, reduced to the identity it holds.
@@ -1333,10 +1360,7 @@ mod tests {
     }
 
     /// Serves jet2 and jet side by side, from the same starting state.
-    fn serve_both(
-        fixture: &Fixture,
-        check: impl FnOnce(SocketAddr, SocketAddr, &mut RingConsumer<'_, IdentityChange>),
-    ) {
+    fn serve_both(fixture: &Fixture, check: impl FnOnce(SocketAddr, SocketAddr, &mut SenderEnd)) {
         serve(fixture, |jet2, identities| {
             serve_jet(fixture, |jet| check(jet, jet2, identities));
         });
@@ -1481,26 +1505,19 @@ mod tests {
         path
     }
 
-    // ---------------------------------------------------------------- layout and config
+    // ---------------------------------------------------------- server params and config
 
     #[test]
-    fn server_config_fits_the_layout() {
-        assert!(LAYOUT.footprint().is_ok());
-        assert_eq!(server_config().validate(&LAYOUT), Ok(()));
-        assert_eq!(LAYOUT.send_bytes(), 2 << 20);
+    fn server_config_fits_the_server_params() {
+        assert!(SERVER_PARAMS.footprint().is_ok());
+        assert_eq!(server_config().validate(&SERVER_PARAMS), Ok(()));
+        assert_eq!(SERVER_PARAMS.send_bytes(), 2 << 20);
     }
 
     #[test]
     #[should_panic(expected = "admin response buffer is 4095 bytes")]
     fn a_short_response_buffer_panics() {
-        let mut footprint = Footprint::default();
-        let ring_layout = RingLayout { depth: 1 };
-        ring_layout.add_to::<IdentityChange>(&mut footprint);
-        let mut slab = vec![0u8; footprint.total() + REGION_ALIGN];
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        let mut carver = Carver::new(&mut slab[offset..offset + footprint.total()]);
-        let (producer, _consumer) =
-            ring::format::<IdentityChange>(&mut carver, &ring_layout).unwrap();
+        let (producer, _consumer) = leaked_slot_link::<IdentityChange>(1, 64);
         let mut response = vec![0u8; RESPONSE_BYTES - 1];
         let _ = AdminHandler::new(
             AdminDeps {
@@ -1682,7 +1699,7 @@ mod tests {
         let allowed = Keypair::new();
         let fixture = Fixture {
             allowed_identity: Some(allowed.pubkey()),
-            ring_depth: 64,
+            identity_slots: 64,
             ..Fixture::new()
         };
         serve_both(&fixture, |jet, jet2, _| {
@@ -1728,7 +1745,7 @@ mod tests {
         let allowed = Keypair::new();
         let fixture = Fixture {
             allowed_identity: Some(allowed.pubkey()),
-            ring_depth: 64,
+            identity_slots: 64,
             ..Fixture::new()
         };
         serve_both(&fixture, |jet, jet2, _| {
@@ -1853,6 +1870,62 @@ mod tests {
     }
 
     #[test]
+    fn keypairs_sent_in_any_request_are_wiped_from_the_server_memory() {
+        let keypairs: Vec<Keypair> = (0..4).map(|_| Keypair::new()).collect();
+        // The keypair as it travels: a JSON array of its 64 bytes.
+        let texts: Vec<String> = keypairs
+            .iter()
+            .map(|keypair| keypair_bytes(keypair).to_string())
+            .collect();
+        serve_then_inspect(
+            &Fixture::new(),
+            |address, identities| {
+                // Applied.
+                let (status, _) = rpc(
+                    address,
+                    "setIdentityFromBytes",
+                    Some(json!([keypair_bytes(&keypairs[0]), false])),
+                );
+                assert_eq!(status, 200);
+                assert!(identities.pop().is_some());
+                // A notification: not run.
+                let notification = format!(
+                    r#"{{"jsonrpc":"2.0","method":"setIdentityFromBytes","params":[{},false]}}"#,
+                    texts[1]
+                );
+                let reply = request(address, "POST", "/", JSON, notification.as_bytes());
+                assert_eq!(reply.status, 200);
+                // Malformed JSON: a parse error.
+                let malformed = format!(r#"{{"params":[{}"#, texts[2]);
+                assert_eq!(
+                    request(address, "POST", "/", JSON, malformed.as_bytes()).status,
+                    200
+                );
+                // The wrong content type: refused before JSON-RPC.
+                let refused = request(
+                    address,
+                    "POST",
+                    "/",
+                    Some("text/plain"),
+                    texts[3].as_bytes(),
+                );
+                assert_eq!(refused.status, 415);
+                assert!(identities.pop().is_none());
+            },
+            |memory| {
+                for text in &texts {
+                    assert!(
+                        !memory
+                            .windows(text.len())
+                            .any(|window| window == text.as_bytes()),
+                        "a keypair stayed in the server's memory"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
     fn refused_identities_push_nothing() {
         let allowed = Keypair::new();
         let fixture = Fixture {
@@ -1968,9 +2041,9 @@ mod tests {
     }
 
     #[test]
-    fn a_full_identities_ring_is_busy_and_keeps_the_identity() {
+    fn every_identity_slot_taken_is_busy_and_keeps_the_identity() {
         let fixture = Fixture {
-            ring_depth: 1,
+            identity_slots: 1,
             ..Fixture::new()
         };
         serve(&fixture, |address, identities| {

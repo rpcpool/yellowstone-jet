@@ -7948,6 +7948,7 @@ dependencies = [
  "mio",
  "thiserror 2.0.21",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -8022,6 +8023,7 @@ dependencies = [
 name = "yellowstone-jet2"
 version = "0.1.0"
 dependencies = [
+ "agave-transaction-view",
  "anyhow",
  "base64 0.23.1",
  "bs58",
@@ -8031,6 +8033,7 @@ dependencies = [
  "jetz",
  "jsonrpsee",
  "lazy_static",
+ "libc",
  "prometheus",
  "rustls",
  "serde",
@@ -8041,8 +8044,10 @@ dependencies = [
  "solana-hash",
  "solana-keypair",
  "solana-message",
+ "solana-packet",
  "solana-pubkey 4.4.0",
  "solana-rpc-client-api",
+ "solana-sdk-ids",
  "solana-signature",
  "solana-signer",
  "solana-system-interface",

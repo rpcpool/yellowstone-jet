@@ -5,7 +5,7 @@
 
 use {
     jet_http::{
-        Config, Handler, Request, ResponseWriter, Sent, Server, ServerLayout, ServerMemory,
+        Config, Handler, Request, ResponseWriter, Sent, Server, ServerMemory, ServerParams,
         ShutdownHandle,
     },
     std::{
@@ -19,19 +19,19 @@ use {
 /// Longest any test waits on the network before failing.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The layout most tests use: few connections, default buffers (16 KiB each way).
-pub const TEST_LAYOUT: ServerLayout = ServerLayout {
+/// The params most tests use: few connections, default buffers (16 KiB each way).
+pub const TEST_LAYOUT: ServerParams = ServerParams {
     max_connections: 16,
     connection_scratch_bytes: 32 * 1024,
 };
 
-/// Formats `layout` in a region carved from a leaked `Vec`, as a caller would from its own
-/// slab.
-pub fn server_memory(layout: &ServerLayout) -> ServerMemory<'static> {
-    let footprint = layout.footprint().unwrap();
-    let slab = vec![0u8; footprint + ServerLayout::ALIGN].leak();
-    let offset = slab.as_ptr().align_offset(ServerLayout::ALIGN);
-    ServerMemory::format(&mut slab[offset..offset + footprint], layout).unwrap()
+/// Formats `params` in a region taken from a leaked `Vec`, as a caller would from its own
+/// allocation.
+pub fn server_memory(params: &ServerParams) -> ServerMemory<'static> {
+    let footprint = params.footprint().unwrap();
+    let allocation = vec![0u8; footprint + ServerParams::ALIGNMENT].leak();
+    let offset = allocation.as_ptr().align_offset(ServerParams::ALIGNMENT);
+    ServerMemory::format(&mut allocation[offset..offset + footprint], params).unwrap()
 }
 
 /// A server running on its own thread; stops and joins when dropped.
@@ -48,12 +48,12 @@ impl TestServer {
 
     pub fn start_with<H: Handler + Send + 'static>(
         config: Config,
-        layout: &ServerLayout,
+        params: &ServerParams,
         handler: H,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = Server::new(listener, config, server_memory(layout), handler).unwrap();
+        let server = Server::new(listener, config, server_memory(params), handler).unwrap();
         let shutdown = server.shutdown_handle();
         let thread = thread::spawn(move || server.run());
         Self {

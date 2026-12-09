@@ -231,10 +231,7 @@ fn drain(
 mod tests {
     use {
         super::*,
-        crate::{
-            carve::{Carver, Footprint, REGION_ALIGN},
-            link::ring::{self, RingLayout, RingProducer},
-        },
+        crate::link::ring::{RingProducer, leaked_ring},
         solana_pubkey::Pubkey,
         solana_signature::Signature,
         std::net::SocketAddr,
@@ -486,14 +483,7 @@ mod tests {
         RingProducer<'static, TraceRecord>,
         RingConsumer<'static, TraceRecord>,
     ) {
-        let layout = RingLayout { depth };
-        let mut footprint = Footprint::default();
-        layout.add_to::<TraceRecord>(&mut footprint);
-        let len = footprint.total();
-        let slab = vec![0u8; len + REGION_ALIGN].leak();
-        let offset = slab.as_ptr().align_offset(REGION_ALIGN);
-        let mut carver = Carver::new(&mut slab[offset..offset + len]);
-        ring::format::<TraceRecord>(&mut carver, &layout).unwrap()
+        leaked_ring::<TraceRecord>(depth)
     }
 
     /// Builds a record told apart from others by `send_at_slot`.

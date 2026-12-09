@@ -18,6 +18,7 @@ name = "jet2"
 path = "src/bin/jet2.rs"
 
 [dependencies]
+agave-transaction-view = "6.1.0"
 anyhow = { workspace = true }
 base64 = { workspace = true }
 bs58 = { workspace = true }
@@ -26,16 +27,21 @@ form_urlencoded = "1"
 futures = { workspace = true }
 jetz = { path = "../../../ztpu/rust/jetz" }
 lazy_static = { workspace = true }
+libc = { workspace = true }
 prometheus = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_yaml = { workspace = true }
 solana-client = { workspace = true }
 solana-clock = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic", "copy"] }
 solana-keypair = { workspace = true }
+solana-message = { workspace = true }
+solana-packet = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rpc-client-api = { workspace = true }
+solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-transaction = { workspace = true, features = ["wincode"] }
@@ -60,7 +66,6 @@ tikv-jemallocator = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }
 solana-message = { workspace = true }
 solana-system-interface = { workspace = true, features = ["bincode"] }
-serde_yaml = { workspace = true }
 
 [lints]
 workspace = true
