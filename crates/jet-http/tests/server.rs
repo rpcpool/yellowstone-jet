@@ -4,7 +4,7 @@ mod common;
 
 use {
     common::{TEST_LAYOUT, TestServer, pattern, server_memory},
-    jet_http::{Config, ConfigError, Server, ServerError, ServerParams, handler_fn},
+    jet_http::{Config, ConfigError, IdleStrategy, Server, ServerError, ServerParams, handler_fn},
     std::{
         io::{BufRead, Read, Write},
         net::TcpListener,
@@ -512,6 +512,54 @@ fn closure_handler_serves_requests() {
 #[test]
 fn shutdown_stops_run_and_closes_connections() {
     let server = TestServer::start(config());
+    let mut client = server.connect();
+    assert_eq!(client.get("/hello").status, 200);
+    drop(server); // Joins the thread: `run` returned Ok.
+    assert!(client.is_closed_by_server());
+}
+
+// ---- Busy spin ----
+
+fn busy_spin_config() -> Config {
+    Config {
+        idle_strategy: IdleStrategy::BusySpin,
+        ..config()
+    }
+}
+
+#[test]
+fn busy_spin_serves_keep_alive_requests() {
+    let server = TestServer::start(busy_spin_config());
+    let mut client = server.connect();
+    for round in 0..20 {
+        let body = format!("round {round}");
+        assert_eq!(client.post("/echo", body.as_bytes()).body, body.as_bytes());
+    }
+}
+
+#[test]
+fn busy_spin_serves_a_client_that_arrives_after_an_idle_spell() {
+    let server = TestServer::start(busy_spin_config());
+    // Longer than the 100 ms sweep tick, so the loop spins through several idle sweeps.
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(server.connect().get("/hello").status, 200);
+}
+
+#[test]
+fn busy_spin_still_closes_idle_connections() {
+    let server = TestServer::start(Config {
+        idle_timeout: Duration::from_millis(200),
+        ..busy_spin_config()
+    });
+    let mut client = server.connect();
+    assert_eq!(client.get("/hello").status, 200);
+    // Blocks until the server closes (bounded by `IO_TIMEOUT`).
+    assert!(client.is_closed_by_server());
+}
+
+#[test]
+fn busy_spin_stops_on_shutdown() {
+    let server = TestServer::start(busy_spin_config());
     let mut client = server.connect();
     assert_eq!(client.get("/hello").status, 200);
     drop(server); // Joins the thread: `run` returned Ok.

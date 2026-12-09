@@ -20,5 +20,12 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+libc = { workspace = true }
+
+[[bench]]
+name = "throughput"
+harness = false
+
 [lints]
 workspace = true

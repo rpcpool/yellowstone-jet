@@ -59,6 +59,7 @@
 //! | Write a handler as a closure | [`handler_fn`]`(\|request, response\| response.send(200, body))` |
 //! | Learn the port after binding port 0 | `listener.local_addr()`, before [`Server::new`] |
 //! | Stop from another thread | [`Server::shutdown_handle`], then [`ShutdownHandle::shutdown`] |
+//! | Cut idle wake-up latency, at the cost of a core | `Config { idle_strategy: `[`IdleStrategy::BusySpin`]`, ..Config::default() }` |
 //! | Zero a request that carries a secret once it is answered | [`ResponseWriter::wipe_request`]`().send(..)` |
 //!
 //! # Contract
@@ -99,7 +100,7 @@ mod response;
 mod server;
 
 pub use {
-    config::Config,
+    config::{Config, IdleStrategy},
     error::{
         ConfigError, FormatError, ParamsError, RegionTooSmall, RequestExceedsReceiveBuffer,
         ServerError,

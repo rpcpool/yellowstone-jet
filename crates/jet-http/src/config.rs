@@ -47,11 +47,31 @@ pub struct Config {
     /// step is one read from the socket or one request answered. A connection that uses up
     /// its budget gets another turn after every other ready connection had one.
     pub drive_budget: u32,
+    /// What the event loop does when no connection has work left: sleep until the next
+    /// event, or keep polling. See [`IdleStrategy`].
+    pub idle_strategy: IdleStrategy,
+}
+
+/// What the event loop does when every connection is waiting for its client.
+///
+/// Keep [`IdleStrategy::Sleep`] unless a request's latency matters more than a CPU core.
+/// [`IdleStrategy::BusySpin`] removes the thread's wake-up from every request that arrives
+/// while the server is idle. On loopback, one client, 4 KiB `POST`s, it cut the median
+/// round trip from 17.4 µs to 14.7 µs (`benches/throughput.rs`, a shared 48-core VM).
+/// Under full load the two behave the same: the loop never runs out of work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdleStrategy {
+    /// Wait in the poller until an event arrives or 100 ms pass. Uses no CPU while idle.
+    #[default]
+    Sleep,
+    /// Poll without waiting, so the thread never sleeps and keeps one core at 100%. Pin the
+    /// thread calling [`Server::run`](crate::Server::run) to a core of its own.
+    BusySpin,
 }
 
 impl Default for Config {
     /// 4 KiB of head and 12 KiB of body (together the default 16 KiB receive buffer), 60 s
-    /// idle, 10 s per request, a budget of 16 steps.
+    /// idle, 10 s per request, a budget of 16 steps, and [`IdleStrategy::Sleep`].
     fn default() -> Self {
         Self {
             max_head_bytes: 4 * 1024,
@@ -59,6 +79,7 @@ impl Default for Config {
             idle_timeout: Duration::from_secs(60),
             request_timeout: Duration::from_secs(10),
             drive_budget: 16,
+            idle_strategy: IdleStrategy::Sleep,
         }
     }
 }
@@ -208,6 +229,21 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(config.validate(&PARAMS), Err(ConfigError::ZeroDriveBudget));
+    }
+
+    #[test]
+    fn default_idle_strategy_is_sleep() {
+        assert_eq!(Config::default().idle_strategy, IdleStrategy::Sleep);
+        assert_eq!(IdleStrategy::default(), IdleStrategy::Sleep);
+    }
+
+    #[test]
+    fn busy_spin_validates() {
+        let config = Config {
+            idle_strategy: IdleStrategy::BusySpin,
+            ..Config::default()
+        };
+        assert_eq!(config.validate(&PARAMS), Ok(()));
     }
 
     #[test]

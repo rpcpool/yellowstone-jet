@@ -2,7 +2,7 @@
 
 use {
     crate::{
-        config::Config,
+        config::{Config, IdleStrategy},
         driver::{Drive, Session},
         error::ServerError,
         handler::Handler,
@@ -32,6 +32,25 @@ const EVENT_CAPACITY: usize = 256;
 /// Clients accepted per pass before the loop serves connections again; the rest are accepted
 /// on the next pass.
 const ACCEPT_BUDGET: usize = 64;
+
+/// How long one pass may wait in the poller.
+///
+/// # Arguments
+///
+/// * `has_pending_work` - A client waits to be accepted, or a connection waits for another
+///   turn: the pass must not sleep.
+/// * `idle_strategy` - What to do when there is no such work.
+///
+/// # Returns
+///
+/// [`Duration::ZERO`] when there is pending work or the strategy is
+/// [`IdleStrategy::BusySpin`]; [`TIMER_TICK`] otherwise, so the timeout sweep still runs.
+const fn poll_timeout(has_pending_work: bool, idle_strategy: IdleStrategy) -> Duration {
+    match (has_pending_work, idle_strategy) {
+        (true, _) | (false, IdleStrategy::BusySpin) => Duration::ZERO,
+        (false, IdleStrategy::Sleep) => TIMER_TICK,
+    }
+}
 
 /// A single-threaded HTTP/1.1 server over plain TCP, running in memory the caller formatted.
 ///
@@ -178,11 +197,7 @@ impl<'a, H: Handler> Server<'a, H> {
         let mut last_sweep = Instant::now();
         loop {
             let has_pending_work = self.listener_ready || self.memory.ready_count() > 0;
-            let timeout = if has_pending_work {
-                Duration::ZERO
-            } else {
-                TIMER_TICK
-            };
+            let timeout = poll_timeout(has_pending_work, self.config.idle_strategy);
             match self.poll.poll(&mut events, Some(timeout)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -337,5 +352,26 @@ impl<'a, H: Handler> Server<'a, H> {
         // Dropping the session closes its socket.
         drop(session);
         self.memory.release(slot_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_waits_one_tick_when_idle() {
+        assert_eq!(poll_timeout(false, IdleStrategy::Sleep), TIMER_TICK);
+    }
+
+    #[test]
+    fn sleep_does_not_wait_with_pending_work() {
+        assert_eq!(poll_timeout(true, IdleStrategy::Sleep), Duration::ZERO);
+    }
+
+    #[test]
+    fn busy_spin_never_waits() {
+        assert_eq!(poll_timeout(false, IdleStrategy::BusySpin), Duration::ZERO);
+        assert_eq!(poll_timeout(true, IdleStrategy::BusySpin), Duration::ZERO);
     }
 }
