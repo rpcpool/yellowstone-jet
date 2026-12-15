@@ -224,7 +224,7 @@ impl<'a> IngressHandler<'a> {
             "response scratch is {} bytes, needs {RESPONSE_BYTES}",
             response.len()
         );
-        // Checked here rather than by `messages::write_policies` on the first transaction.
+        // Checked here rather than by `Request::publish` on the first transaction.
         assert!(
             deps.requests.slot_size() >= REQUEST_SLOT_SIZE as usize,
             "request slots are {} bytes, need {REQUEST_SLOT_SIZE}",

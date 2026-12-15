@@ -98,7 +98,8 @@ pub struct ConfigThreads {
     pub request_slots: u32,
     /// Most clients the transaction port serves at once.
     pub max_http_connections: usize,
-    /// Signatures the sender remembers to drop duplicates within a slot: a power of two.
+    /// Signatures the sender remembers to drop duplicates within a slot: a power of two, at
+    /// least 4.
     pub dedup_capacity: u32,
     /// Trace records that may wait for the tokio forwarder: a power of two. Records beyond
     /// it are dropped and counted.

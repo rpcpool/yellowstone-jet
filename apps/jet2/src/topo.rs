@@ -197,8 +197,9 @@ impl Plan {
     ///
     /// [`PlanError::ServerParams`] if the ingress server's params are invalid,
     /// [`PlanError::Link`] if the request link's or trace ring's are,
-    /// [`PlanError::Sender`] if the sender's dedup capacity is not a power of two (or its
-    /// size overflows), and [`PlanError::Layout`] if the footprint overflows `usize`.
+    /// [`PlanError::Sender`] if the sender's dedup capacity is not a power of two of at least
+    /// 4 (or its size overflows), and [`PlanError::Layout`] if the footprint overflows
+    /// `usize`.
     pub fn new(params: PlanParams) -> Result<Self, PlanError> {
         let mut layout = Layout::new();
         // The order of these calls is the order of the objects in the region, and the
@@ -447,22 +448,22 @@ mod tests {
         let mut region = Region::map(plan.footprint()).unwrap();
         let formatted = plan.format(region.bytes_mut()).unwrap();
         let (mut requests_out, mut requests_in) = formatted.request_link.join();
-        let mut slot = requests_out.claim().unwrap();
-        slot.buf_mut()[0] = 1;
-        let meta = TxMeta {
-            signature: Default::default(),
-            signer: Default::default(),
-            recent_blockhash: Default::default(),
-            durable_nonce: false,
-            x_request_id: None,
-            x_subscription_id: None,
-            policy_count: 0,
-        };
-        slot.publish(1, meta);
+        let (transaction, wire) = crate::messages::test_transfer();
+        let view =
+            agave_transaction_view::transaction_view::SanitizedTransactionView::try_new_sanitized(
+                wire.as_slice(),
+                &crate::transaction::SANITIZE_CONFIG,
+            )
+            .unwrap();
+        crate::messages::Request::new(&view, &[], None, None)
+            .unwrap()
+            .publish(requests_out.claim().unwrap());
         let received = requests_in.pop().unwrap();
+        let request =
+            crate::messages::RequestView::new(requests_in.slot_bytes(received.slot), &received);
         assert_eq!(
-            (received.meta, requests_in.payload(&received)),
-            (meta, &[1][..])
+            (request.signature(), request.wire()),
+            (transaction.signatures[0], wire.as_slice())
         );
 
         let (mut identities_out, mut identities_in) = formatted.identity_link.join();
@@ -528,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_dedup_capacity_not_a_power_of_two_is_an_error_not_a_panic() {
-        for capacity in [0, 3, 50_000] {
+        for capacity in [0, 2, 3, 50_000] {
             let mut bad = plan_params(None);
             bad.sender.dedup_capacity = capacity;
             assert!(matches!(

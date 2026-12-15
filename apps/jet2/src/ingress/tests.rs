@@ -2,13 +2,13 @@
 //! driven over TCP as a client would, with the request link read as the sender would.
 
 use {
-    super::*,
     super::{
         api::FORWARDING_POLICIES_HEADER,
         rpc::{
             JSONRPC_CONTENT_TYPES, JSONRPC_METHOD_NOT_ALLOWED, JSONRPC_OPENING_SCAN_BYTES,
             JSONRPC_UNSUPPORTED_CONTENT_TYPE,
         },
+        *,
     },
     crate::{
         jsonrpc::{
@@ -16,7 +16,7 @@ use {
         },
         link::slot_link::{LinkConsumer, leaked_slot_link},
         mem::region::Region,
-        messages::{self, MAX_FORWARDING_POLICIES, REQUEST_SLOT_SIZE},
+        messages::{MAX_FORWARDING_POLICIES, REQUEST_SLOT_SIZE, RequestFields, RequestView},
         transaction::MAX_LEGACY_OR_V0_BYTES,
     },
     base64::{Engine as _, prelude::BASE64_STANDARD},
@@ -78,9 +78,9 @@ impl Reply {
     }
 }
 
-/// A transaction the sender would pop: its descriptor, wire bytes and policies.
+/// A transaction the sender would pop: its fields, wire bytes and policies.
 struct Popped {
-    meta: TxMeta,
+    request: RequestFields,
     wire: Vec<u8>,
     policies: Vec<Pubkey>,
 }
@@ -94,14 +94,11 @@ impl Sender {
     /// Pops and releases the next request, if any.
     fn pop(&mut self) -> Option<Popped> {
         let received = self.requests.pop()?;
+        let request = RequestView::new(self.requests.slot_bytes(received.slot), &received);
         let popped = Popped {
-            meta: received.meta,
-            wire: self.requests.payload(&received).to_vec(),
-            policies: messages::read_policies(
-                self.requests.slot_bytes(received.slot),
-                received.meta.policy_count,
-            )
-            .collect(),
+            request: request.fields(),
+            wire: request.wire().to_vec(),
+            policies: request.policies().collect(),
         };
         self.requests.release(received.slot);
         Some(popped)
@@ -342,8 +339,8 @@ fn send_transaction_lands_in_the_link_with_its_descriptor_and_policies() {
 
         let popped = sender.pop().expect("published");
         assert_eq!(
-            popped.meta,
-            TxMeta {
+            popped.request,
+            RequestFields {
                 signature: transaction.signatures[0],
                 signer: transaction.message.static_account_keys()[0],
                 recent_blockhash: *transaction.message.recent_blockhash(),
@@ -379,8 +376,8 @@ fn send_transaction_defaults_to_base58_and_ignores_extra_params() {
             transaction.signatures[0].to_string()
         );
         let popped = sender.pop().unwrap();
-        assert_eq!(popped.meta.policy_count, 0);
-        assert_eq!(popped.meta.x_request_id, None);
+        assert_eq!(popped.request.policy_count, 0);
+        assert_eq!(popped.request.x_request_id, None);
     });
 }
 
@@ -403,7 +400,7 @@ fn durable_nonce_transactions_are_marked() {
             VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
         let reply = send_base64(address, "/", &[], &transaction);
         assert_eq!(reply.status, 200);
-        assert!(sender.pop().unwrap().meta.durable_nonce);
+        assert!(sender.pop().unwrap().request.durable_nonce);
     });
 }
 
@@ -488,9 +485,12 @@ fn a_full_link_answers_busy_until_the_sender_catches_up() {
         assert_eq!(rpc_error(&busy), (SERVER_BUSY, BUSY_MESSAGE.to_owned()));
         assert_eq!(busy.json()["id"], 1);
 
-        assert_eq!(sender.pop().unwrap().meta.signature, first.signatures[0]);
+        assert_eq!(sender.pop().unwrap().request.signature, first.signatures[0]);
         assert_eq!(send_base64(address, "/", &[], &second).status, 200);
-        assert_eq!(sender.pop().unwrap().meta.signature, second.signatures[0]);
+        assert_eq!(
+            sender.pop().unwrap().request.signature,
+            second.signatures[0]
+        );
     });
 }
 
@@ -730,7 +730,7 @@ fn a_full_link_answers_busy_only_for_a_transaction_that_passes_every_check() {
         );
         assert_eq!((reply.status, reply.text()), (503, BUSY_MESSAGE));
 
-        assert_eq!(sender.pop().unwrap().meta.signature, first.signatures[0]);
+        assert_eq!(sender.pop().unwrap().request.signature, first.signatures[0]);
         assert!(sender.pop().is_none());
     });
 }
@@ -960,7 +960,7 @@ fn sixteen_policies_are_accepted_and_seventeen_refused() {
         };
         assert_eq!(send(MAX_FORWARDING_POLICIES).status, 200);
         assert_eq!(
-            usize::from(sender.pop().unwrap().meta.policy_count),
+            usize::from(sender.pop().unwrap().request.policy_count),
             MAX_FORWARDING_POLICIES
         );
         let reply = send(MAX_FORWARDING_POLICIES + 1);
@@ -1240,7 +1240,7 @@ fn send_via_tip_accepts_a_tip_and_ignores_the_subscription_id() {
             reply.json()["result"],
             transaction.signatures[0].to_string()
         );
-        let meta = sender.pop().unwrap().meta;
+        let meta = sender.pop().unwrap().request;
         assert_eq!(meta.x_request_id, Some(request_id));
         assert_eq!(meta.x_subscription_id, None);
     });
@@ -1337,9 +1337,9 @@ fn api_raw_body_is_published_unchanged_with_header_policies() {
         let popped = sender.pop().unwrap();
         assert_eq!(popped.wire, wire(&transaction));
         assert_eq!(popped.policies, policies);
-        assert_eq!(popped.meta.signature, transaction.signatures[0]);
-        assert_eq!(popped.meta.x_request_id, Some(request_id));
-        assert_eq!(popped.meta.x_subscription_id, Some(subscription_id));
+        assert_eq!(popped.request.signature, transaction.signatures[0]);
+        assert_eq!(popped.request.x_request_id, Some(request_id));
+        assert_eq!(popped.request.x_subscription_id, Some(subscription_id));
     });
 }
 

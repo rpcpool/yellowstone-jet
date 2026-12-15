@@ -227,7 +227,7 @@ const fn round_up(value: usize, alignment: usize) -> Option<usize> {
 /// ```ignore
 /// let mut formatter = Formatter::new(region.bytes_mut(), &layout)?;
 /// let link = SlotLink::<TxMeta>::new(formatter.bytes(link_placement)?, &params)?;
-/// let dedup = formatter.array(dedup_placement, DedupEntry::EMPTY)?;
+/// let dedup = formatter.array(dedup_placement, DedupBucket::EMPTY)?;
 /// ```
 pub struct Formatter<'a> {
     /// The memory not handed out yet.

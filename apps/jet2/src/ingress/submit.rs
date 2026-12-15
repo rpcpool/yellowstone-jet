@@ -32,10 +32,9 @@ use {
     crate::{
         decode::{DECODE_BUFFER_BYTES, DecodeError, decode_transaction, transaction_type_name},
         link::slot_link::LinkProducer,
-        messages::{self, MAX_FORWARDING_POLICIES, TooManyPolicies, TxMeta},
+        messages::{Request, TooManyPolicies, TxMeta},
         transaction::{
             MAX_LEGACY_OR_V0_BYTES, SANITIZE_CONFIG, TipAddresses, is_oversized_legacy_or_v0,
-            uses_durable_nonce,
         },
     },
     agave_transaction_view::transaction_view::UnsanitizedTransactionView,
@@ -277,7 +276,7 @@ impl<'a> Submitter<'a> {
         if is_oversized_legacy_or_v0(wire) {
             return Err(SubmitError::OversizedLegacyOrV0 { size: wire.len() }.into());
         }
-        let (view, transaction_bytes) =
+        let (view, _) =
             UnsanitizedTransactionView::try_new_unsanitized_from_prefix(wire).map_err(|_| {
                 jet_metrics::increment_transaction_deserialize_error("transaction_view");
                 SubmitError::Malformed
@@ -295,37 +294,20 @@ impl<'a> Submitter<'a> {
         let view = view
             .sanitize(&SANITIZE_CONFIG)
             .map_err(|_| reject(SubmitError::SanitizeFailed))?;
-        let policies = submission.policies;
-        if policies.len() > MAX_FORWARDING_POLICIES {
-            return Err(reject(
-                TooManyPolicies {
-                    count: policies.len(),
-                }
-                .into(),
-            ));
-        }
-        // Sanitize passed, so there is at least one signature (every message version needs
-        // a writable signing fee payer) and no more signatures than static keys.
-        let meta = TxMeta {
-            signature: view.signatures()[0],
-            signer: view.static_account_keys()[0],
-            recent_blockhash: *view.recent_blockhash(),
-            durable_nonce: uses_durable_nonce(&view),
-            x_request_id: submission.ids.x_request_id,
-            x_subscription_id: submission.ids.x_subscription_id,
-            // At most `MAX_FORWARDING_POLICIES` (16), checked above.
-            policy_count: policies.len() as u8,
-        };
+        let ids = submission.ids;
+        let request = Request::new(
+            &view,
+            submission.policies,
+            ids.x_request_id,
+            ids.x_subscription_id,
+        )
+        .map_err(|error| reject(error.into()))?;
 
-        let Some(mut slot) = self.requests.claim() else {
+        let Some(slot) = self.requests.claim() else {
             return Err(reject(SubmitError::Busy));
         };
-        // Only the transaction: agave refuses a packet with bytes after it.
-        slot.buf_mut()[..transaction_bytes].copy_from_slice(&wire[..transaction_bytes]);
-        messages::write_policies(slot.buf_mut(), policies)
-            .expect("more policies than a slot holds are refused above");
-        slot.publish(transaction_bytes, meta);
-        Ok(meta.signature)
+        request.publish(slot);
+        Ok(request.signature())
     }
 }
 
@@ -364,7 +346,7 @@ mod tests {
         super::*,
         crate::{
             link::slot_link::{LinkConsumer, leaked_slot_link},
-            messages::REQUEST_SLOT_SIZE,
+            messages::{MAX_FORWARDING_POLICIES, REQUEST_SLOT_SIZE, RequestFields, RequestView},
         },
         base64::{Engine as _, prelude::BASE64_STANDARD},
         solana_hash::Hash,
@@ -441,17 +423,16 @@ mod tests {
         }
     }
 
-    /// Pops the next request: its descriptor, bytes and policies.
-    fn pop(consumer: &mut LinkConsumer<'static, TxMeta>) -> Option<(TxMeta, Vec<u8>, Vec<Pubkey>)> {
+    /// Pops the next request: its fields, bytes and policies.
+    fn pop(
+        consumer: &mut LinkConsumer<'static, TxMeta>,
+    ) -> Option<(RequestFields, Vec<u8>, Vec<Pubkey>)> {
         let received = consumer.pop()?;
+        let request = RequestView::new(consumer.slot_bytes(received.slot), &received);
         let popped = (
-            received.meta,
-            consumer.payload(&received).to_vec(),
-            messages::read_policies(
-                consumer.slot_bytes(received.slot),
-                received.meta.policy_count,
-            )
-            .collect(),
+            request.fields(),
+            request.wire().to_vec(),
+            request.policies().collect(),
         );
         consumer.release(received.slot);
         Some(popped)

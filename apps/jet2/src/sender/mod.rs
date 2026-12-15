@@ -56,7 +56,7 @@ use {
         mem::layout::{FormatError, Formatter, Layout, LayoutError, Placement},
         messages::{
             IDENTITY_SEED_BYTES, IdentityChange, MAX_FORWARDING_POLICIES, MAX_TRANSACTION_BYTES,
-            TraceEvent, TraceRecord, TxMeta, read_policies,
+            RequestView, TraceEvent, TraceRecord, TxMeta,
         },
         metrics::{self, DropReason, EndPhase, EndReason, PayloadOutcome},
     },
@@ -106,20 +106,43 @@ const ROUNDS_SCANNED_PER_LEADER: usize = 4;
 // Every transaction on the request link fits one jetz payload.
 const _: () = assert!(MAX_TRANSACTION_BYTES <= jetz::MAX_PAYLOAD_LEN);
 
-/// One entry of the duplicate filter: a signature and the slot it was seen in. An entry of
-/// another slot counts as empty.
+/// Entries per bucket of the duplicate filter: its associativity.
+pub const DEDUP_WAYS: usize = 4;
+
+/// One entry of the duplicate filter: a signature's tag (its bytes 8..16; bytes 0..8 pick
+/// the bucket) and the slot it was seen in. An entry of another slot counts as empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DedupEntry {
-    signature: [u8; 64],
+    tag: u64,
     slot: Slot,
 }
 
 impl DedupEntry {
     /// An empty entry, to initialize the table with.
     pub const EMPTY: Self = Self {
-        signature: [0; 64],
+        tag: 0,
         // No transaction is ever forwarded at this slot.
         slot: Slot::MAX,
+    };
+}
+
+/// One set of the duplicate filter: [`DEDUP_WAYS`] entries in one 64-byte hardware cache
+/// line, so a lookup reads one line. Aligned to 64, not to the crate's
+/// [`CACHE_LINE`](crate::link::CACHE_LINE) padding: only the sender thread uses the table,
+/// so there is no false sharing to keep apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(64))]
+pub struct DedupBucket {
+    entries: [DedupEntry; DEDUP_WAYS],
+}
+
+const _: () = assert!(size_of::<DedupBucket>() == 64);
+const _: () = assert!(DEDUP_WAYS.is_power_of_two());
+
+impl DedupBucket {
+    /// An empty bucket, to initialize the table with.
+    pub const EMPTY: Self = Self {
+        entries: [DedupEntry::EMPTY; DEDUP_WAYS],
     };
 }
 
@@ -130,7 +153,7 @@ impl DedupEntry {
 ///
 /// ```ignore
 /// // On a successful send:
-/// payloads[payload_slot.index() as usize] = PayloadInfo::new(&meta, slot, destination);
+/// payloads[payload_slot.index() as usize] = PayloadInfo::new(&request, slot, destination);
 /// // On its completion:
 /// let record = payloads[done.payload_slot.index() as usize].trace_record(TraceEvent::Acked);
 /// ```
@@ -162,24 +185,15 @@ impl PayloadInfo {
         destination: UpcomingLeader::EMPTY,
     };
 
-    /// Describes `meta`, forwarded in `slot`, on its way to `destination`.
-    ///
-    /// # Arguments
-    ///
-    /// * `meta` - The request's descriptor.
-    /// * `slot` - The slot it is forwarded in.
-    /// * `destination` - Where it goes; [`UpcomingLeader::EMPTY`]'s address when unknown.
-    ///
-    /// # Returns
-    ///
-    /// The payload's description.
-    const fn new(meta: &TxMeta, slot: Slot, destination: UpcomingLeader) -> Self {
+    /// Describes `request`, forwarded in `slot`, on its way to `destination`. Reads its
+    /// signature, fee payer and client ids from the slot.
+    fn new(request: &RequestView<'_>, slot: Slot, destination: UpcomingLeader) -> Self {
         Self {
-            signature: *meta.signature.as_array(),
+            signature: *request.signature().as_array(),
             send_at_slot: slot,
-            x_request_id: meta.x_request_id,
-            x_subscription_id: meta.x_subscription_id,
-            signer: meta.signer,
+            x_request_id: request.x_request_id(),
+            x_subscription_id: request.x_subscription_id(),
+            signer: request.signer(),
             destination,
         }
     }
@@ -213,7 +227,8 @@ impl PayloadInfo {
 /// ([`SenderParams::conns_per_client`], [`SenderParams::payload_slots`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SenderParams {
-    /// Signatures remembered to drop duplicates within a slot: a power of two.
+    /// Signatures remembered to drop duplicates within a slot: a power of two, at least
+    /// [`DEDUP_WAYS`].
     pub dedup_capacity: u32,
     /// jetz payload slots: [`jetz::Config::payload_slots`].
     pub payload_slots: u32,
@@ -239,9 +254,10 @@ impl SenderParams {
 /// Why the sender's tables could not be placed or formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SenderTablesError {
-    /// The dedup table must have a power-of-two number of entries, so a signature's
-    /// prefix masks to an entry.
-    #[error("dedup capacity {0} is not a power of two")]
+    /// The dedup table must have a power-of-two number of entries, at least
+    /// [`DEDUP_WAYS`], so it splits into a power-of-two number of buckets and a
+    /// signature's prefix masks to one.
+    #[error("dedup capacity {0} is not a power of two of at least {DEDUP_WAYS}")]
     DedupCapacity(u32),
     /// The footprint overflows `usize`.
     #[error(transparent)]
@@ -254,7 +270,7 @@ pub enum SenderTablesError {
 /// Where the sender's tables go inside their memory, from its start.
 #[derive(Debug, Clone, Copy)]
 struct SenderTablesPlacements {
-    /// `dedup_capacity` [`DedupEntry`]s.
+    /// `dedup_capacity / DEDUP_WAYS` [`DedupBucket`]s.
     dedup: Placement,
     /// `payload_slots` [`PayloadInfo`]s.
     payloads: Placement,
@@ -279,18 +295,19 @@ struct SenderTablesPlacements {
 ///
 /// # Errors
 ///
-/// [`SenderTablesError::DedupCapacity`] if `dedup_capacity` is 0 or not a power of two;
-/// [`SenderTablesError::Layout`] if the size overflows `usize`.
+/// [`SenderTablesError::DedupCapacity`] if `dedup_capacity` is not a power of two of at
+/// least [`DEDUP_WAYS`]; [`SenderTablesError::Layout`] if the size overflows `usize`.
 fn place_sender_tables(
     params: SenderParams,
 ) -> Result<(Layout, SenderTablesPlacements), SenderTablesError> {
-    if !params.dedup_capacity.is_power_of_two() {
+    let dedup_capacity = params.dedup_capacity as usize;
+    if !dedup_capacity.is_power_of_two() || dedup_capacity < DEDUP_WAYS {
         return Err(SenderTablesError::DedupCapacity(params.dedup_capacity));
     }
     let leader_window = params.leader_window as usize;
     let mut layout = Layout::new();
     let placements = SenderTablesPlacements {
-        dedup: layout.place_array::<DedupEntry>(params.dedup_capacity as usize)?,
+        dedup: layout.place_array::<DedupBucket>(dedup_capacity / DEDUP_WAYS)?,
         payloads: layout.place_array::<PayloadInfo>(params.payload_slots as usize)?,
         conns: layout.place_array::<ConnEntry>(params.conns_per_client() as usize)?,
         upcoming: layout.place_array::<UpcomingLeader>(leader_window)?,
@@ -334,8 +351,9 @@ const fn max_alignment(a: usize, b: usize) -> usize {
 /// let sender = Sender::new(&runtime, identity, tables, requests_in, identities_in, traces_out, deps)?;
 /// ```
 pub struct SenderTables<'a> {
-    /// The duplicate filter, direct-mapped by signature.
-    dedup: &'a mut [DedupEntry],
+    /// The duplicate filter, 4-way set-associative by signature; a power-of-two number of
+    /// buckets.
+    dedup: &'a mut [DedupBucket],
     /// One entry per jetz payload slot.
     payloads: &'a mut [PayloadInfo],
     /// One entry per jetz connection slot: the window's, then the extra destinations'.
@@ -350,7 +368,7 @@ impl<'a> SenderTables<'a> {
     /// The alignment the tables' memory must start at: the largest of their entries'.
     pub const ALIGNMENT: usize = max_alignment(
         max_alignment(
-            max_alignment(align_of::<DedupEntry>(), align_of::<PayloadInfo>()),
+            max_alignment(align_of::<DedupBucket>(), align_of::<PayloadInfo>()),
             max_alignment(align_of::<ConnEntry>(), align_of::<UpcomingLeader>()),
         ),
         align_of::<WindowAction>(),
@@ -369,8 +387,9 @@ impl<'a> SenderTables<'a> {
     ///
     /// # Errors
     ///
-    /// [`SenderTablesError::DedupCapacity`] if [`SenderParams::dedup_capacity`] is 0 or not
-    /// a power of two; [`SenderTablesError::Layout`] if the size overflows `usize`.
+    /// [`SenderTablesError::DedupCapacity`] if [`SenderParams::dedup_capacity`] is not a
+    /// power of two of at least [`DEDUP_WAYS`]; [`SenderTablesError::Layout`] if the size
+    /// overflows `usize`.
     pub fn footprint(params: &SenderParams) -> Result<usize, SenderTablesError> {
         Ok(place_sender_tables(*params)?.0.footprint())
     }
@@ -395,7 +414,7 @@ impl<'a> SenderTables<'a> {
         let (layout, placements) = place_sender_tables(*params)?;
         let mut formatter = Formatter::new(mem, &layout)?;
         Ok(Self {
-            dedup: formatter.array(placements.dedup, DedupEntry::EMPTY)?,
+            dedup: formatter.array(placements.dedup, DedupBucket::EMPTY)?,
             payloads: formatter.array(placements.payloads, PayloadInfo::EMPTY)?,
             conns: formatter.array(placements.conns, ConnEntry::EMPTY)?,
             upcoming: formatter.array(placements.upcoming, UpcomingLeader::EMPTY)?,
@@ -768,21 +787,24 @@ impl<'rt, 'a> Sender<'rt, 'a> {
             current_slot,
             ..
         } = self;
-        let meta = &received.meta;
+        // Each field is read from the slot when needed: a dropped request reads only its
+        // blockhash and signature.
+        let request = RequestView::new(requests.slot_bytes(received.slot), received);
         let slot = *current_slot;
         jet_metrics::sts_received_inc();
         if is_expired(
             &*deps.block_heights,
-            &meta.recent_blockhash,
-            meta.durable_nonce,
+            &request.recent_blockhash(),
+            request.durable_nonce(),
         ) {
             metrics::transaction_dropped(DropReason::Expired);
-            tracing::trace!(signature = %meta.signature, "transaction expired, dropping");
+            tracing::trace!(signature = %request.signature(), "transaction expired, dropping");
             return;
         }
-        if record_signature(tables.dedup, &meta.signature, slot) {
+        let signature = request.signature();
+        if record_signature(tables.dedup, &signature, slot) {
             metrics::transaction_dropped(DropReason::Duplicate);
-            tracing::trace!(signature = %meta.signature, "transaction already forwarded in this slot, skipping");
+            tracing::trace!(%signature, "transaction already forwarded in this slot, skipping");
             return;
         }
 
@@ -795,11 +817,12 @@ impl<'rt, 'a> Sender<'rt, 'a> {
         let leaders: &[Pubkey] =
             unsafe { std::slice::from_raw_parts(lookahead.as_ptr().cast(), leader_count) };
 
-        let slot_bytes = requests.slot_bytes(received.slot);
-        let wire = &slot_bytes[..received.len as usize];
+        let wire = request.wire();
+        // Read once, copied per destination below.
+        let payload = PayloadInfo::new(&request, slot, UpcomingLeader::EMPTY);
         let mut policy_buf = [Pubkey::new_from_array([0; 32]); MAX_FORWARDING_POLICIES];
         let mut policy_count = 0;
-        for policy in read_policies(slot_bytes, meta.policy_count) {
+        for policy in request.policies() {
             policy_buf[policy_count] = policy;
             policy_count += 1;
         }
@@ -828,7 +851,10 @@ impl<'rt, 'a> Sender<'rt, 'a> {
                         client.as_mut(),
                         entry.and_then(ConnEntry::ready_conn),
                         wire,
-                        PayloadInfo::new(meta, slot, destination),
+                        PayloadInfo {
+                            destination,
+                            ..payload
+                        },
                         tables.payloads,
                         traces,
                         &deps.activity,
@@ -849,7 +875,10 @@ impl<'rt, 'a> Sender<'rt, 'a> {
                         client.as_mut(),
                         entry.ready_conn(),
                         wire,
-                        PayloadInfo::new(meta, slot, destination),
+                        PayloadInfo {
+                            destination,
+                            ..payload
+                        },
                         tables.payloads,
                         traces,
                         &deps.activity,
@@ -858,12 +887,12 @@ impl<'rt, 'a> Sender<'rt, 'a> {
                 Route::Denied(leader) => {
                     jet_metrics::sts_tpu_denied_inc_by(1);
                     metrics::transaction_dropped(DropReason::PolicyDenied);
-                    tracing::trace!(signature = %meta.signature, %leader, "transaction is not allowed to be sent to this leader");
+                    tracing::trace!(%signature, %leader, "transaction is not allowed to be sent to this leader");
                 }
                 Route::PolicyError(leader) => {
                     jet_metrics::shield_policies_not_found_inc();
                     metrics::transaction_dropped(DropReason::PolicyError);
-                    tracing::trace!(signature = %meta.signature, %leader, "shield policy not found, skipping this leader");
+                    tracing::trace!(%signature, %leader, "shield policy not found, skipping this leader");
                 }
             },
         );
@@ -1083,35 +1112,51 @@ fn is_expired(
 
 /// Records `signature` as forwarded in `slot`, unless it already was.
 ///
-/// The table is direct-mapped by the signature's first 8 bytes: a signature evicts
-/// whatever shared its entry, so a duplicate whose entry was taken by another signature
-/// in the meantime goes through again. An entry of another slot counts as empty, so
-/// nothing is cleared when the slot changes.
+/// The table is 4-way set-associative, as a CPU cache: the signature's bytes 0..8 pick a
+/// bucket, its bytes 8..16 are the tag compared within it. An entry of another slot counts
+/// as empty, so nothing is cleared when the slot changes; a signature takes the first such
+/// entry, and only when all [`DEDUP_WAYS`] hold this slot's signatures does it evict one,
+/// the way its tag's low bits pick. A duplicate goes through again only if its entry was
+/// evicted that way in the meantime.
+///
+/// An honest signature's bytes are uniform, so they spread over the buckets with no
+/// hashing. Two signatures equal in their first 16 bytes count as one: a client cannot
+/// get that by accident, and a sender of junk can only get it with a signature it has
+/// already seen. Chosen bytes can only churn the one bucket they land in.
 ///
 /// # Arguments
 ///
-/// * `dedup` - The table; its length is a power of two.
+/// * `dedup` - The buckets; their number is a power of two.
 /// * `signature` - The transaction's first signature.
 /// * `slot` - The current slot.
 ///
 /// # Returns
 ///
 /// `true` if `signature` was already recorded in `slot`: a duplicate.
-fn record_signature(dedup: &mut [DedupEntry], signature: &Signature, slot: Slot) -> bool {
+fn record_signature(dedup: &mut [DedupBucket], signature: &Signature, slot: Slot) -> bool {
     let bytes = signature.as_array();
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&bytes[..8]);
-    // The length is a power of two (`SenderTables::new` refuses any other): the mask is a
-    // modulo.
-    let entry_index = u64::from_le_bytes(prefix) as usize & (dedup.len() - 1);
-    let entry = &mut dedup[entry_index];
-    if entry.slot == slot && entry.signature == *bytes {
-        return true;
-    }
-    *entry = DedupEntry {
-        signature: *bytes,
-        slot,
+    let read_u64 = |start: usize| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[start..start + 8]);
+        u64::from_le_bytes(word)
     };
+    // The bucket count is a power of two (`SenderTables::new` refuses any other): the mask
+    // is a modulo.
+    let bucket_index = read_u64(0) as usize & (dedup.len() - 1);
+    let tag = read_u64(8);
+    let entries = &mut dedup[bucket_index].entries;
+    let mut free_way = None;
+    for (way, entry) in entries.iter().enumerate() {
+        if entry.slot != slot {
+            free_way.get_or_insert(way);
+        } else if entry.tag == tag {
+            return true;
+        }
+    }
+    // Every way holds this slot's signatures: evict one, picked by the tag's low bits,
+    // which are as random as the signature. `DEDUP_WAYS` is a power of two.
+    let way = free_way.unwrap_or(tag as usize & (DEDUP_WAYS - 1));
+    entries[way] = DedupEntry { tag, slot };
     false
 }
 
@@ -1263,7 +1308,8 @@ mod tests {
         Pubkey::new_from_array([byte; 32])
     }
 
-    /// A signature whose first 8 bytes (the dedup index) are `prefix` and the rest `fill`.
+    /// A signature whose bytes 0..8 (the dedup bucket) are `prefix` and the rest `fill`,
+    /// so its dedup tag is `fill` in every byte.
     fn signature(prefix: u64, fill: u8) -> Signature {
         let mut bytes = [fill; 64];
         bytes[..8].copy_from_slice(&prefix.to_le_bytes());
@@ -1284,12 +1330,22 @@ mod tests {
         // Old contents do not matter: every entry starts empty.
         region.bytes_mut().fill(0xFF);
         let tables = SenderTables::new(&mut region.bytes_mut()[..footprint], &PARAMS).unwrap();
-        assert_eq!(tables.dedup.len(), 64);
+        // 64 entries, 4 per bucket.
+        assert_eq!(tables.dedup.len(), 16);
         assert_eq!(tables.payloads.len(), 16);
         assert_eq!(tables.conns.len(), 12);
         assert_eq!(tables.upcoming.len(), 10);
         assert_eq!(tables.actions.len(), 10);
-        assert!(tables.dedup.iter().all(|entry| *entry == DedupEntry::EMPTY));
+        assert!(
+            tables
+                .dedup
+                .iter()
+                .all(|bucket| *bucket == DedupBucket::EMPTY)
+        );
+        assert!(
+            tables.dedup.as_ptr().addr().is_multiple_of(64),
+            "each bucket is one cache line"
+        );
         assert!(tables.conns.iter().all(|entry| *entry == ConnEntry::EMPTY));
         // The last table ends at the footprint.
         let end = tables.actions.as_ptr_range().end.addr();
@@ -1317,7 +1373,7 @@ mod tests {
     #[test]
     fn empty_window_and_no_extras_still_format() {
         let params = SenderParams {
-            dedup_capacity: 1,
+            dedup_capacity: DEDUP_WAYS as u32,
             payload_slots: 1,
             leader_window: 0,
             extra_destinations: 0,
@@ -1329,8 +1385,9 @@ mod tests {
     }
 
     #[test]
-    fn a_dedup_capacity_not_a_power_of_two_is_an_error_not_a_panic() {
-        for dedup_capacity in [0, 3, 48, 50_000] {
+    fn a_dedup_capacity_not_a_power_of_two_of_at_least_a_bucket_is_an_error_not_a_panic() {
+        // 1 and 2 are powers of two, but less than one bucket.
+        for dedup_capacity in [0, 1, 2, 3, 48, 50_000] {
             let params = SenderParams {
                 dedup_capacity,
                 ..PARAMS
@@ -1351,7 +1408,7 @@ mod tests {
 
     #[test]
     fn same_signature_in_the_same_slot_is_a_duplicate() {
-        let mut dedup = [DedupEntry::EMPTY; 8];
+        let mut dedup = [DedupBucket::EMPTY; 2];
         let sig = signature(3, 1);
         assert!(!record_signature(&mut dedup, &sig, 100));
         assert!(record_signature(&mut dedup, &sig, 100));
@@ -1360,7 +1417,7 @@ mod tests {
 
     #[test]
     fn same_signature_in_the_next_slot_is_forwarded_again() {
-        let mut dedup = [DedupEntry::EMPTY; 8];
+        let mut dedup = [DedupBucket::EMPTY; 2];
         let sig = signature(3, 1);
         assert!(!record_signature(&mut dedup, &sig, 100));
         assert!(!record_signature(&mut dedup, &sig, 101));
@@ -1370,31 +1427,82 @@ mod tests {
     }
 
     #[test]
-    fn colliding_signature_overwrites_the_entry() {
-        let mut dedup = [DedupEntry::EMPTY; 8];
-        // Prefixes 3 and 11 share entry 3 of 8.
-        let first = signature(3, 1);
-        let second = signature(11, 2);
-        assert!(!record_signature(&mut dedup, &first, 100));
-        assert!(!record_signature(&mut dedup, &second, 100));
-        // `first` was evicted: it goes through again.
-        assert!(!record_signature(&mut dedup, &first, 100));
-        // Different signatures in different entries do not interfere.
-        let other = signature(4, 1);
-        assert!(!record_signature(&mut dedup, &other, 100));
-        assert!(record_signature(&mut dedup, &first, 100));
+    fn a_bucket_remembers_as_many_signatures_as_it_has_ways() {
+        let mut dedup = [DedupBucket::EMPTY; 2];
+        // Prefix 3 is bucket 1 of 2 for all of them; their tags differ.
+        let sigs: Vec<_> = (1..=DEDUP_WAYS as u8)
+            .map(|fill| signature(3, fill))
+            .collect();
+        for sig in &sigs {
+            assert!(!record_signature(&mut dedup, sig, 100));
+        }
+        for sig in &sigs {
+            assert!(record_signature(&mut dedup, sig, 100), "{sig}");
+        }
+        // The other bucket is untouched.
+        assert_eq!(dedup[0], DedupBucket::EMPTY);
     }
 
     #[test]
-    fn signatures_differing_only_past_the_prefix_are_not_duplicates() {
-        let mut dedup = [DedupEntry::EMPTY; 8];
-        assert!(!record_signature(&mut dedup, &signature(3, 1), 100));
+    fn one_more_than_the_ways_evicts_the_way_its_tag_picks() {
+        let mut dedup = [DedupBucket::EMPTY; 2];
+        // Filled in order: fill 1 in way 0, 2 in way 1, 3 in way 2, 4 in way 3.
+        for fill in 1..=4 {
+            assert!(!record_signature(&mut dedup, &signature(3, fill), 100));
+        }
+        // Fill 5's tag is 0x0505..05, whose low bits pick way 1: fill 2 is evicted.
+        assert!(!record_signature(&mut dedup, &signature(3, 5), 100));
+        for fill in [1, 3, 4, 5] {
+            assert!(
+                record_signature(&mut dedup, &signature(3, fill), 100),
+                "{fill}"
+            );
+        }
+        // Fill 2 goes through again.
         assert!(!record_signature(&mut dedup, &signature(3, 2), 100));
     }
 
     #[test]
+    fn entries_of_an_older_slot_are_taken_before_any_eviction() {
+        let mut dedup = [DedupBucket::EMPTY; 2];
+        for fill in 1..=4 {
+            assert!(!record_signature(&mut dedup, &signature(3, fill), 100));
+        }
+        // A full bucket of slot 100 is empty for slot 101: four new signatures all fit,
+        // none evicting another.
+        for fill in 5..=8 {
+            assert!(!record_signature(&mut dedup, &signature(3, fill), 101));
+        }
+        for fill in 5..=8 {
+            assert!(
+                record_signature(&mut dedup, &signature(3, fill), 101),
+                "{fill}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_tag_in_another_bucket_is_not_a_duplicate() {
+        let mut dedup = [DedupBucket::EMPTY; 2];
+        // Prefixes 3 and 4 are buckets 1 and 0; both tags are 0x0101..01.
+        assert!(!record_signature(&mut dedup, &signature(3, 1), 100));
+        assert!(!record_signature(&mut dedup, &signature(4, 1), 100));
+    }
+
+    #[test]
+    fn signatures_equal_in_their_first_16_bytes_count_as_one() {
+        let mut dedup = [DedupBucket::EMPTY; 2];
+        let sig = signature(3, 1);
+        let mut bytes = *sig.as_array();
+        bytes[16] ^= 0xFF;
+        bytes[63] ^= 0xFF;
+        assert!(!record_signature(&mut dedup, &sig, 100));
+        assert!(record_signature(&mut dedup, &Signature::from(bytes), 100));
+    }
+
+    #[test]
     fn empty_entry_is_not_a_duplicate_of_the_zero_signature() {
-        let mut dedup = [DedupEntry::EMPTY; 1];
+        let mut dedup = [DedupBucket::EMPTY; 1];
         assert!(!record_signature(
             &mut dedup,
             &Signature::from([0u8; 64]),
@@ -1660,25 +1768,38 @@ mod tests {
 
     #[test]
     fn payload_info_describes_the_request_in_its_trace_record() {
-        let meta = TxMeta {
-            signature: signature(5, 6),
-            signer: pubkey(2),
-            recent_blockhash: Hash::default(),
-            durable_nonce: false,
-            x_request_id: Some(Uuid::from_u128(1)),
-            x_subscription_id: Some(Uuid::from_u128(2)),
-            policy_count: 0,
+        use {
+            crate::{
+                link::slot_link::leaked_slot_link,
+                messages::{REQUEST_SLOT_SIZE, Request, test_transfer},
+                transaction::SANITIZE_CONFIG,
+            },
+            agave_transaction_view::transaction_view::SanitizedTransactionView,
         };
+        let (transaction, wire) = test_transfer();
+        let view =
+            SanitizedTransactionView::try_new_sanitized(wire.as_slice(), &SANITIZE_CONFIG).unwrap();
+        let ids = (Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
+        let (mut producer, mut consumer) = leaked_slot_link::<TxMeta>(1, REQUEST_SLOT_SIZE);
+        Request::new(&view, &[], ids.0, ids.1)
+            .unwrap()
+            .publish(producer.claim().unwrap());
+        let received = consumer.pop().unwrap();
+        let request = RequestView::new(consumer.slot_bytes(received.slot), &received);
+
         let destination = UpcomingLeader {
             pubkey: pubkey(3),
             addr: SocketAddr::from(([10, 0, 0, 3], 8009)),
         };
-        let record = PayloadInfo::new(&meta, 42, destination).trace_record(TraceEvent::Stopped);
-        assert_eq!(record.info.signature, meta.signature);
-        assert_eq!(record.info.signer, meta.signer);
+        let record = PayloadInfo::new(&request, 42, destination).trace_record(TraceEvent::Stopped);
+        assert_eq!(record.info.signature, transaction.signatures[0]);
+        assert_eq!(
+            record.info.signer,
+            transaction.message.static_account_keys()[0]
+        );
         assert_eq!(record.info.send_at_slot, 42);
-        assert_eq!(record.info.x_request_id, meta.x_request_id);
-        assert_eq!(record.info.x_subscription_id, meta.x_subscription_id);
+        assert_eq!(record.info.x_request_id, ids.0);
+        assert_eq!(record.info.x_subscription_id, ids.1);
         assert_eq!(record.leader, destination.pubkey);
         assert_eq!(record.leader_addr, destination.addr);
         assert_eq!(record.event, TraceEvent::Stopped);
