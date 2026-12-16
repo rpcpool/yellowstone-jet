@@ -1,14 +1,16 @@
-//! Proves that a plain-TCP server allocates nothing while it serves: accepting, reading,
-//! answering, pipelining, yielding, refusing and closing all run in the formatted memory.
+//! Proves that the plain-TCP server and client allocate nothing once running: every request,
+//! response, connect and close runs in the formatted memory.
 //!
-//! A counting global allocator counts allocations made on the server thread only, from the
-//! moment `run` is entered.
+//! A counting global allocator counts allocations on the thread under test only.
 
 mod common;
 
 use {
     common::{Client, Routes, TEST_LAYOUT, server_memory},
-    jet_http::{Config, Server},
+    jet_http::{
+        Config, Server,
+        client::{self, ClientConfig, ClientMemory, ClientParams, Endpoint},
+    },
     std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
@@ -136,5 +138,65 @@ fn serving_plain_tcp_allocates_nothing_on_the_server_thread() {
 
     shutdown.shutdown();
     thread.join().unwrap().unwrap();
+    assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_plain_tcp_client_allocates_nothing_after_new() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::new(
+        listener,
+        Config::default(),
+        server_memory(&TEST_LAYOUT),
+        Routes,
+    );
+    let server = server.unwrap();
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.run());
+
+    let params = ClientParams {
+        max_connections: 4,
+        request_bytes: 8 * 1024,
+        response_bytes: 16 * 1024,
+    };
+    let footprint = params.footprint().unwrap();
+    let mut allocation = vec![0u8; footprint + ClientParams::ALIGNMENT];
+    let offset = allocation.as_ptr().align_offset(ClientParams::ALIGNMENT);
+    let memory = ClientMemory::format(&mut allocation[offset..offset + footprint], &params);
+    let endpoint = Endpoint::plain("127.0.0.1", address.port()).unwrap();
+    let mut client =
+        client::Client::new(endpoint, ClientConfig::default(), memory.unwrap()).unwrap();
+
+    COUNTED.with(|counted| counted.set(true));
+    let mut completed = 0;
+    let mut bodies_ok = true;
+    for round in 0..50 {
+        // A full set of requests in flight; every fifth round asks the server to close, so
+        // connections are opened again.
+        for _ in 0..params.max_connections {
+            let mut writer = client.request("POST", "/echo").unwrap();
+            if round % 5 == 0 {
+                writer = writer.header("connection", "close");
+            }
+            writer.send(b"hello").unwrap();
+        }
+        while client.in_flight_count() > 0 {
+            client
+                .poll(Duration::from_millis(50), |completion| {
+                    completed += 1;
+                    bodies_ok &= completion
+                        .result
+                        .is_ok_and(|response| response.body() == b"hello");
+                })
+                .unwrap();
+        }
+    }
+    COUNTED.with(|counted| counted.set(false));
+
+    shutdown.shutdown();
+    server_thread.join().unwrap().unwrap();
+    assert_eq!(completed, 50 * params.max_connections);
+    assert!(bodies_ok);
     assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
 }

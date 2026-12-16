@@ -332,7 +332,7 @@ impl<'a> ResponseWriter<'a> {
 /// # Returns
 ///
 /// `true` for ASCII letters, digits and ``!#$%&'*+-.^_`|~``.
-fn is_token_byte(byte: u8) -> bool {
+pub(crate) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 

@@ -7947,6 +7947,7 @@ dependencies = [
  "httparse",
  "libc",
  "mio",
+ "rustls",
  "thiserror 2.0.21",
  "tracing",
  "zeroize",

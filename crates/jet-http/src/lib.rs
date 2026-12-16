@@ -6,6 +6,9 @@
 //! a region you hand it; it never decides where that memory comes from. Serving then
 //! allocates nothing.
 //!
+//! The [`client`] module is the matching client, over plain TCP or TLS, driven from the
+//! caller's own loop.
+//!
 //! ```
 //! use {
 //!     jet_http::{Config, Server, ServerParams, ServerMemory, handler_fn},
@@ -98,6 +101,8 @@ mod memory;
 mod request;
 mod response;
 mod server;
+
+pub mod client;
 
 pub use {
     config::{Config, IdleStrategy},
