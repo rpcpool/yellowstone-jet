@@ -2,8 +2,16 @@
 all-features = true
 
 [advisories]
+# Report unmaintained transitive crates too, as the CI cargo-deny action does.
+unmaintained = "all"
 ignore = [
     # curve25519-dalek 4.1.3 AVX-512 backend bug: affects only nightly builds on AVX-512 CPUs, and
     # we build on stable. No fixed 4.x release exists; remove once on curve25519-dalek 5.
     "RUSTSEC-2026-0620",
+    # bincode is unmaintained. The Solana crates depend on it; remove once they migrate.
+    "RUSTSEC-2025-0141",
+    # unsafe-libyaml is unmaintained. It comes in through serde_yaml.
+    "RUSTSEC-2024-0449",
+    # humantime is unmaintained. It comes in through humantime-serde.
+    "RUSTSEC-2026-0542",
 ]
