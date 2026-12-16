@@ -24,7 +24,7 @@ Ships `yellowstone-jet-tpu-client` 0.9.0.
 
 ### Fixes
 
-- The HTTP txn trace drain no longer stops at the first transport error (no HTTP response). It resends the failed payload up to `reconnect_attempts` times, after 100ms, 1s, then 10s for each later attempt. Any HTTP response ends the reconnection. While it reconnects, the drain drops new traces and logs how many it dropped. Payloads already queued are sent once the endpoint answers. After the last failed attempt the drain stops with the error, as before. Set `reconnect_attempts: 0` to stop at the first transport error [#197](https://github.com/rpcpool/yellowstone-jet/pull/197).
+- The HTTP txn trace drain no longer stops at the first transport error (no HTTP response). It drops the failed payload and tries to reconnect up to `reconnect_attempts` times, after 100ms, 1s, then 10s for each later attempt. Each attempt POSTs an empty body, and any HTTP response ends the reconnection. No payload is ever resent. While it reconnects, the drain drops new traces and logs how many it dropped, failed payload included. Payloads already queued are sent once the endpoint answers. After the last failed attempt the drain stops with the error, as before. Set `reconnect_attempts: 0` to stop at the first transport error [#197](https://github.com/rpcpool/yellowstone-jet/pull/197).
 
 ### Misc
 

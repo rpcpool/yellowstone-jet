@@ -85,15 +85,16 @@ struct SentPayload {
     lines: usize,
 }
 
-/// A send that failed, with its payload so the caller can retry or re-queue it.
+/// A send that failed, with the number of lines its dropped payload held.
 struct FailedSend {
     error: reqwest::Error,
-    payload: NdjsonPayload,
+    lines: usize,
 }
 
 type SendResult = Result<SentPayload, FailedSend>;
 
-type BoxedSend = Pin<Box<dyn Future<Output = SendResult> + Send>>;
+/// A reconnect probe: the HTTP status the endpoint answered with, or the transport error.
+type BoxedProbe = Pin<Box<dyn Future<Output = Result<reqwest::StatusCode, reqwest::Error>> + Send>>;
 
 /// Builds and sends the NDJSON POST requests of an [`HttpTxnTraceDrain`].
 struct PayloadSender {
@@ -103,16 +104,8 @@ struct PayloadSender {
 }
 
 impl PayloadSender {
-    /// Builds the POST for `payload` and returns the future that sends it. The future measures
-    /// the latency from its first poll, and gives `payload` back if the send fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`reqwest::Error`] when the request cannot be built, e.g. an invalid header.
-    fn send(
-        &self,
-        payload: NdjsonPayload,
-    ) -> Result<impl Future<Output = SendResult> + Send + 'static, reqwest::Error> {
+    /// Builds the NDJSON POST, with the credential headers, that carries `body`.
+    fn request(&self, body: Bytes) -> Result<reqwest::Request, reqwest::Error> {
         let request_builder = self.client.request(Method::POST, self.url.as_str());
         let request_builder = match &self.credentials {
             Some(Credentials::XHeaders(headers)) => {
@@ -122,38 +115,49 @@ impl PayloadSender {
             }
             None => request_builder,
         };
-        let request = request_builder
-            .body(payload.data.clone())
+        request_builder
+            .body(body)
             .header(CONTENT_TYPE, "application/x-ndjson")
-            .build()?;
-        let response = self.client.execute(request);
+            .build()
+    }
+
+    /// Builds the POST for `payload` and returns the future that sends it. The future measures
+    /// the latency from its first poll. A failed payload is dropped, never sent again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`reqwest::Error`] when the request cannot be built, e.g. an invalid header.
+    fn send(
+        &self,
+        payload: NdjsonPayload,
+    ) -> Result<impl Future<Output = SendResult> + Send + 'static, reqwest::Error> {
+        let lines = payload.len;
+        let response = self.client.execute(self.request(payload.data)?);
         Ok(async move {
             prom::inc_total_requests();
             let started_at = Instant::now();
             match response.await.and_then(reqwest::Response::error_for_status) {
                 Ok(_response) => Ok(SentPayload {
                     latency: started_at.elapsed(),
-                    lines: payload.len,
+                    lines,
                 }),
-                Err(error) => Err(FailedSend { error, payload }),
+                Err(error) => Err(FailedSend { error, lines }),
             }
         })
     }
 
-    /// Sends `payload` after waiting `delay`.
+    /// Waits `delay`, then POSTs an empty body to test the connection. Any HTTP response,
+    /// whatever its status, means the endpoint is reachable again.
     ///
     /// # Errors
     ///
     /// Same as [`PayloadSender::send`].
-    fn send_after(
-        &self,
-        delay: Duration,
-        payload: NdjsonPayload,
-    ) -> Result<BoxedSend, reqwest::Error> {
-        let send = self.send(payload)?;
+    fn probe_after(&self, delay: Duration) -> Result<BoxedProbe, reqwest::Error> {
+        let request = self.request(Bytes::new())?;
+        let client = self.client.clone();
         Ok(Box::pin(async move {
             tokio::time::sleep(delay).await;
-            send.await
+            Ok(client.execute(request).await?.status())
         }))
     }
 }
@@ -186,13 +190,13 @@ impl ReconnectBackoff {
     }
 }
 
-/// Retries the payload that hit a transport error until the endpoint answers or the attempts
-/// run out, and counts the traces the drain drops in the meantime.
+/// Probes the endpoint after a transport error until it answers or the attempts run out, and
+/// counts the traces the drain drops in the meantime. It never resends a payload.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// let mut reconnect = Reconnect::start(error, payload, 3, ReconnectBackoff::DEFAULT, &sender)?;
+/// let mut reconnect = Reconnect::start(error, failed.lines, 3, ReconnectBackoff::DEFAULT, &sender)?;
 /// // While `poll_reconnect` is pending, drop new traces and count them.
 /// reconnect.dropped_traces += trace_count(&response);
 /// match reconnect.poll_reconnect(&sender, cx) {
@@ -202,31 +206,31 @@ impl ReconnectBackoff {
 /// }
 /// ```
 struct Reconnect {
-    retry: BoxedSend,
+    probe: BoxedProbe,
     attempt_number: u64,
     max_attempts: u64,
     backoff: ReconnectBackoff,
     dropped_traces: u64,
 }
 
-/// The end of a [`Reconnect`]: the endpoint answered the retried payload.
+/// The end of a [`Reconnect`]: the endpoint answered a probe.
 struct Reconnected {
     attempts: u64,
     dropped_traces: u64,
-    /// The retried payload's outcome: sent, or refused with an HTTP status.
-    outcome: SendResult,
+    /// The status the endpoint answered the probe with.
+    status: reqwest::StatusCode,
 }
 
 impl Reconnect {
-    /// Starts reconnecting after `error`, the transport error that failed `payload`. The first
-    /// attempt resends `payload` after `backoff.delay(1)`.
+    /// Starts reconnecting after `error`, the transport error that dropped a payload of
+    /// `dropped_lines` traces. The first probe goes out after `backoff.delay(1)`.
     ///
     /// # Errors
     ///
-    /// Returns `error` when `max_attempts` is 0, or the error that prevents building the retry.
+    /// Returns `error` when `max_attempts` is 0, or the error that prevents building the probe.
     fn start(
         error: reqwest::Error,
-        payload: NdjsonPayload,
+        dropped_lines: usize,
         max_attempts: u64,
         backoff: ReconnectBackoff,
         sender: &PayloadSender,
@@ -242,38 +246,36 @@ impl Reconnect {
             error.without_url()
         );
         Ok(Self {
-            retry: sender.send_after(delay, payload)?,
+            probe: sender.probe_after(delay)?,
             attempt_number: 1,
             max_attempts,
             backoff,
-            dropped_traces: 0,
+            dropped_traces: dropped_lines as u64,
         })
     }
 
-    /// Drives the current attempt. A transport error schedules the next attempt; an HTTP
-    /// response of any status ends the reconnection.
+    /// Drives the current probe. A transport error schedules the next probe; an HTTP response
+    /// of any status ends the reconnection.
     ///
     /// # Errors
     ///
-    /// Returns the last transport error once `max_attempts` attempts failed.
+    /// Returns the last transport error once `max_attempts` probes failed.
     fn poll_reconnect(
         &mut self,
         sender: &PayloadSender,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Reconnected, HttpTxnTraceDrainError>> {
         loop {
-            let outcome = std::task::ready!(self.retry.as_mut().poll(cx));
-            let FailedSend { error, payload } = match outcome {
-                Err(failed) if failed.error.status().is_none() => failed,
-                outcome => {
+            let error = match std::task::ready!(self.probe.as_mut().poll(cx)) {
+                Ok(status) => {
                     return std::task::Poll::Ready(Ok(Reconnected {
                         attempts: self.attempt_number,
                         dropped_traces: self.dropped_traces,
-                        outcome,
+                        status,
                     }));
                 }
+                Err(error) => error.without_url(),
             };
-            let error = error.without_url();
             if self.attempt_number >= self.max_attempts {
                 tracing::error!(
                     attempts = self.attempt_number,
@@ -290,7 +292,7 @@ impl Reconnect {
                 ?delay,
                 "txn trace drain reconnect attempt failed: {error}"
             );
-            self.retry = sender.send_after(delay, payload)?;
+            self.probe = sender.probe_after(delay)?;
         }
     }
 }
@@ -660,8 +662,9 @@ pub struct HttpTxnTraceDrainConfig {
     #[serde(default = "default_max_inflight_sends")]
     pub max_inflight_sends: usize,
     ///
-    /// How many times to resend a payload after a transport error (no HTTP response). The
-    /// attempts wait 100ms, 1s, then 10s for every later attempt. Traces that arrive while reconnecting
+    /// How many times to try reconnecting after a transport error (no HTTP response). The
+    /// payload that failed is dropped, never resent. Each attempt POSTs an empty body after
+    /// waiting 100ms, 1s, then 10s for every later attempt. Traces that arrive while reconnecting
     /// are dropped and counted in the log. After the last failed attempt the drain stops with
     /// the error. 0 stops the drain on the first transport error. Default: 3.
     #[serde(default = "default_reconnect_attempts")]
@@ -788,15 +791,14 @@ where
         Ok(())
     }
 
-    /// Records a finished send. The first transport error starts a [`Reconnect`] that resends
-    /// its payload; a payload failed by a transport error during the reconnection is queued
-    /// again in front.
+    /// Records a finished send. A failed payload is dropped. The first transport error starts a
+    /// [`Reconnect`]; a payload failed by a transport error during it counts as dropped traces.
     ///
     /// # Errors
     ///
     /// Same as [`Reconnect::start`].
     fn on_send_finished(&mut self, outcome: SendResult) -> Result<(), HttpTxnTraceDrainError> {
-        let FailedSend { error, payload } = match outcome {
+        let FailedSend { error, lines } = match outcome {
             Ok(sent) => {
                 // Accumulated into the periodic summary (see `SendMetricsSummary`) rather than
                 // logged here, one line per send.
@@ -808,12 +810,12 @@ where
         self.send_metrics.record_failure();
         if let Some(status) = error.status() {
             tracing::error!("Failed to send txn trace payload: HTTP status {}", status);
-        } else if self.reconnect.is_some() {
-            self.pending_ndjson_payloads.push_front(payload);
+        } else if let Some(reconnect) = &mut self.reconnect {
+            reconnect.dropped_traces += lines as u64;
         } else {
             self.reconnect = Some(Reconnect::start(
                 error,
-                payload,
+                lines,
                 self.reconnect_attempts,
                 self.reconnect_backoff,
                 &self.sender,
@@ -909,15 +911,15 @@ where
                         tracing::warn!(
                             attempts = reconnected.attempts,
                             dropped_traces = reconnected.dropped_traces,
+                            probe_status = %reconnected.status,
                             "txn trace drain reconnected, dropped {} traces while reconnecting",
                             reconnected.dropped_traces
                         );
-                        this.on_send_finished(reconnected.outcome)?;
                         // The backlog can be sent again.
                         is_drainable = true;
                     }
                     std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                    // The retry registered a waker.
+                    // The probe registered a waker.
                     std::task::Poll::Pending => {}
                 }
             }
@@ -945,7 +947,7 @@ where
                         // Nothing in flight and nothing new happened this round: we're
                         // purely waiting on the source, whose waker was already registered
                         // by `poll_drain_source` (we only get here via its `Done` or
-                        // `Pending` case), or on the reconnect retry, which registered its own.
+                        // `Pending` case), or on the reconnect probe, which registered its own.
                         return std::task::Poll::Pending;
                     }
                 }
@@ -1474,10 +1476,10 @@ mod tests {
         }
     }
 
-    /// A reconnection whose retry never finishes.
+    /// A reconnection whose probe never finishes.
     fn stalled_reconnect() -> Reconnect {
         Reconnect {
-            retry: Box::pin(std::future::pending()),
+            probe: Box::pin(std::future::pending()),
             attempt_number: 1,
             max_attempts: DEFAULT_RECONNECT_ATTEMPTS,
             backoff: TEST_BACKOFF,
@@ -1485,8 +1487,15 @@ mod tests {
         }
     }
 
+    /// Splits `bodies` into the payload signatures and the number of empty bodies (probes).
+    fn payloads_and_probes(bodies: &[Vec<u8>]) -> (Vec<String>, usize) {
+        let (probes, payloads): (Vec<_>, Vec<_>) =
+            bodies.iter().cloned().partition(|body| body.is_empty());
+        (body_signatures(&payloads), probes.len())
+    }
+
     #[tokio::test]
-    async fn drain_resends_the_failed_payload_after_a_transport_error() {
+    async fn drain_reconnects_without_resending_the_failed_payload() {
         let (first, first_signature) = tx_sent(true);
         let (second, second_signature) = tx_sent(true);
         let drain = test_drain(stream::iter([first, second]), 1);
@@ -1498,21 +1507,23 @@ mod tests {
         .await;
 
         result.unwrap();
+        // The failed payload, an empty probe, then the payload queued before the error.
+        assert!(!bodies[0].is_empty());
+        assert!(bodies[1].is_empty());
         assert_eq!(
-            body_signatures(&bodies),
-            [
-                first_signature.to_string(),
-                first_signature.to_string(),
-                second_signature.to_string()
-            ]
+            payloads_and_probes(&bodies),
+            (
+                vec![first_signature.to_string(), second_signature.to_string()],
+                1
+            )
         );
         assert!(drain.reconnect.is_none());
         assert_eq!(drain.send_metrics.failed_sends, 1);
-        assert_eq!(drain.send_metrics.successful_sends, 2);
+        assert_eq!(drain.send_metrics.successful_sends, 1);
     }
 
     #[tokio::test]
-    async fn drain_retries_until_the_last_reconnect_attempt_succeeds() {
+    async fn drain_reconnects_when_the_last_probe_gets_an_answer() {
         let (first, first_signature) = tx_sent(true);
         let mut drain = test_drain(stream::iter([first]), 1);
         drain.reconnect_attempts = 2;
@@ -1522,14 +1533,16 @@ mod tests {
 
         result.unwrap();
         assert_eq!(
-            body_signatures(&bodies),
-            vec![first_signature.to_string(); 3]
+            payloads_and_probes(&bodies),
+            (vec![first_signature.to_string()], 2)
         );
-        assert_eq!(drain.send_metrics.successful_sends, 1);
+        assert!(drain.reconnect.is_none());
+        assert_eq!(drain.send_metrics.failed_sends, 1);
+        assert_eq!(drain.send_metrics.successful_sends, 0);
     }
 
     #[tokio::test]
-    async fn an_http_status_ends_the_reconnection() {
+    async fn an_http_status_answer_to_the_probe_ends_the_reconnection() {
         // A 500 still proves the endpoint is reachable: the drain goes back to normal sending.
         let (first, first_signature) = tx_sent(true);
         let (second, second_signature) = tx_sent(true);
@@ -1543,24 +1556,24 @@ mod tests {
 
         result.unwrap();
         assert_eq!(
-            body_signatures(&bodies),
-            [
-                first_signature.to_string(),
-                first_signature.to_string(),
-                second_signature.to_string()
-            ]
+            payloads_and_probes(&bodies),
+            (
+                vec![first_signature.to_string(), second_signature.to_string()],
+                1
+            )
         );
-        assert_eq!(drain.send_metrics.failed_sends, 2);
+        // The probe is not a payload send: only the first payload counts as failed.
+        assert_eq!(drain.send_metrics.failed_sends, 1);
         assert_eq!(drain.send_metrics.successful_sends, 1);
     }
 
     #[tokio::test]
-    async fn drain_fails_once_every_reconnect_attempt_failed() {
-        let (first, _) = tx_sent(true);
+    async fn drain_fails_once_every_probe_failed() {
+        let (first, first_signature) = tx_sent(true);
         let mut drain = test_drain(stream::iter([first]), 1);
         drain.reconnect_attempts = 2;
 
-        // The first send, then exactly `reconnect_attempts` retries.
+        // The first send, then exactly `reconnect_attempts` probes.
         let (_drain, result, bodies) =
             run_against(drain, &[Reply::Hangup, Reply::Hangup, Reply::Hangup]).await;
 
@@ -1568,7 +1581,10 @@ mod tests {
             result,
             Err(HttpTxnTraceDrainError::ReqwestError(e)) if e.status().is_none()
         ));
-        assert_eq!(bodies.len(), 3);
+        assert_eq!(
+            payloads_and_probes(&bodies),
+            (vec![first_signature.to_string()], 2)
+        );
     }
 
     #[tokio::test]
@@ -1596,7 +1612,7 @@ mod tests {
             run_against(drain, &[Reply::Status(503), Reply::Status(200)]).await;
 
         result.unwrap();
-        // The refused payload is not resent.
+        // The refused payload is not resent, and no probe goes out.
         assert_eq!(body_signatures(&bodies)[1], second_signature.to_string());
         assert_eq!(drain.send_metrics.failed_sends, 1);
         assert_eq!(drain.send_metrics.successful_sends, 1);
@@ -1638,7 +1654,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transport_error_while_reconnecting_requeues_the_payload_in_front() {
+    async fn a_transport_error_starts_a_reconnection_that_counts_the_dropped_payload() {
+        let mut drain = test_drain(stream::empty::<TpuSenderResponse>(), 1);
+        drain
+            .pending_ndjson_payloads
+            .push_back(payload(b"queued\n"));
+
+        drain
+            .on_send_finished(Err(FailedSend {
+                error: transport_error().await,
+                lines: 2,
+            }))
+            .unwrap();
+
+        let reconnect = drain.reconnect.as_ref().unwrap();
+        assert_eq!(reconnect.attempt_number, 1);
+        assert_eq!(reconnect.dropped_traces, 2);
+        // The failed payload is not queued again; the backlog is untouched.
+        assert_eq!(drain.pending_ndjson_payloads.len(), 1);
+        assert_eq!(drain.send_metrics.failed_sends, 1);
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_while_reconnecting_drops_and_counts_the_payload() {
         let mut drain = test_drain(stream::empty::<TpuSenderResponse>(), 1);
         drain.reconnect = Some(stalled_reconnect());
         drain
@@ -1648,29 +1686,23 @@ mod tests {
         drain
             .on_send_finished(Err(FailedSend {
                 error: transport_error().await,
-                payload: payload(b"in-flight\n"),
+                lines: 4,
             }))
             .unwrap();
 
-        let queued: Vec<_> = drain
-            .pending_ndjson_payloads
-            .iter()
-            .map(|payload| payload.data.clone())
-            .collect();
-        assert_eq!(queued, [&b"in-flight\n"[..], &b"queued\n"[..]]);
+        let reconnect = drain.reconnect.as_ref().unwrap();
         // Still the first reconnection, not a new one.
-        assert_eq!(drain.reconnect.as_ref().unwrap().attempt_number, 1);
+        assert_eq!(reconnect.attempt_number, 1);
+        assert_eq!(reconnect.dropped_traces, 4);
+        assert_eq!(drain.pending_ndjson_payloads.len(), 1);
         assert_eq!(drain.send_metrics.failed_sends, 1);
     }
 
     #[tokio::test]
-    async fn poll_reconnect_reports_attempts_and_dropped_traces() {
+    async fn poll_reconnect_reports_attempts_dropped_traces_and_status() {
         let sender = test_drain(stream::empty::<TpuSenderResponse>(), 1).sender;
         let mut reconnect = Reconnect {
-            retry: Box::pin(std::future::ready(Ok(SentPayload {
-                latency: Duration::ZERO,
-                lines: 1,
-            }))),
+            probe: Box::pin(std::future::ready(Ok(reqwest::StatusCode::NOT_FOUND))),
             attempt_number: 2,
             max_attempts: 3,
             backoff: TEST_BACKOFF,
@@ -1680,25 +1712,22 @@ mod tests {
         let mut cx = poll_cx();
         let std::task::Poll::Ready(Ok(reconnected)) = reconnect.poll_reconnect(&sender, &mut cx)
         else {
-            panic!("the retry succeeded, the reconnection must end");
+            panic!("the probe got an answer, the reconnection must end");
         };
         assert_eq!(reconnected.attempts, 2);
         assert_eq!(reconnected.dropped_traces, 5);
-        assert!(reconnected.outcome.is_ok());
+        assert_eq!(reconnected.status, reqwest::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn poll_reconnect_schedules_the_next_attempt_after_a_transport_error() {
+    async fn poll_reconnect_schedules_the_next_probe_after_a_transport_error() {
         let sender = test_drain(stream::empty::<TpuSenderResponse>(), 1).sender;
         let error = transport_error().await;
         let mut reconnect = Reconnect {
-            retry: Box::pin(std::future::ready(Err(FailedSend {
-                error,
-                payload: payload(b"{}\n"),
-            }))),
+            probe: Box::pin(std::future::ready(Err(error))),
             attempt_number: 1,
             max_attempts: 2,
-            // Long enough that the next attempt is still waiting when polled.
+            // Long enough that the next probe is still waiting when polled.
             backoff: ReconnectBackoff {
                 initial: Duration::from_secs(60),
                 max: Duration::from_secs(60),
@@ -1712,15 +1741,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poll_reconnect_fails_when_the_last_probe_fails() {
+        let sender = test_drain(stream::empty::<TpuSenderResponse>(), 1).sender;
+        let mut reconnect = Reconnect {
+            probe: Box::pin(std::future::ready(Err(transport_error().await))),
+            attempt_number: 2,
+            max_attempts: 2,
+            backoff: TEST_BACKOFF,
+            dropped_traces: 0,
+        };
+
+        let mut cx = poll_cx();
+        assert!(matches!(
+            reconnect.poll_reconnect(&sender, &mut cx),
+            std::task::Poll::Ready(Err(HttpTxnTraceDrainError::ReqwestError(e)))
+                if e.status().is_none()
+        ));
+    }
+
+    #[tokio::test]
     async fn reconnect_start_with_zero_attempts_returns_the_error() {
         let sender = test_drain(stream::empty::<TpuSenderResponse>(), 1).sender;
-        let result = Reconnect::start(
-            transport_error().await,
-            payload(b"{}\n"),
-            0,
-            TEST_BACKOFF,
-            &sender,
-        );
+        let result = Reconnect::start(transport_error().await, 1, 0, TEST_BACKOFF, &sender);
         assert!(matches!(
             result,
             Err(HttpTxnTraceDrainError::ReqwestError(_))
