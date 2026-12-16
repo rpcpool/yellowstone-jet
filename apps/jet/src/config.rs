@@ -636,7 +636,7 @@ http_txn_trace_drain:
         let drain = wrapper
             .http_txn_trace_drain
             .expect("a valid url should deserialize to Some");
-        assert_eq!(drain.url.as_str(), "http://localhost:8123/");
+        assert_eq!(drain.ndjson.url.as_str(), "http://localhost:8123/");
     }
 
     #[test]
