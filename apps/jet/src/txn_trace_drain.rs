@@ -659,13 +659,11 @@ where
                     this.send_metrics.record_success(latency, lines_sent);
                 }
                 std::task::Poll::Ready(Some(Ok(Err(e)))) => {
+                    this.send_metrics.record_failure();
                     if let Some(status) = e.status() {
-                        this.send_metrics.record_failure();
                         tracing::error!("Failed to send txn trace payload: HTTP status {}", status);
                     } else {
-                        return std::task::Poll::Ready(Err(HttpTxnTraceDrainError::ReqwestError(
-                            e,
-                        )));
+                        tracing::error!("Failed to send txn trace payload: {}", e.without_url());
                     }
                 }
                 std::task::Poll::Ready(Some(Err(e))) => {
@@ -1114,6 +1112,42 @@ mod tests {
             >());
             drain
         });
+    }
+
+    #[tokio::test]
+    async fn drain_continues_after_a_transport_error() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first, _) = tx_sent(true);
+        let (second, signature) = tx_sent(true);
+        let mut drain = test_drain(stream::iter([first, second]), 1);
+        drain.url = Url::parse(&format!("http://{addr}")).unwrap();
+
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request_body(&mut socket).await;
+            drop(socket);
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_http_request_body(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["signature"],
+                signature.to_string()
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(async { (&mut drain).await.unwrap() }, server);
+        })
+        .await
+        .unwrap();
+        assert_eq!(drain.send_metrics.failed_sends, 1);
+        assert_eq!(drain.send_metrics.successful_sends, 1);
     }
 
     /// Reads a minimal HTTP/1.1 request off `socket` and returns its body. Good enough for a
