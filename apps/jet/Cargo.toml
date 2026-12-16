@@ -1,6 +1,6 @@
 [package]
 name = "yellowstone-jet"
-version = "18.1.1"
+version = "19.0.0"
 description = "Yellowstone Jet"
 edition.workspace = true
 authors.workspace = true

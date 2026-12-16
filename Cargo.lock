@@ -7912,7 +7912,7 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-jet"
-version = "18.1.1"
+version = "19.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8006,7 +8006,7 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-jet-tpu-client"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
