@@ -92,7 +92,7 @@ quinn-proto = { workspace = true }
 rand = { workspace = true }
 region = { workspace = true }
 retry = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

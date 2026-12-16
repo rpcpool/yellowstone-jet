@@ -74,8 +74,8 @@ impl KeypairMaterial {
 /// This exists so the TLS client-auth signature is produced straight from our own protected
 /// copy of the secret, instead of going through `rustls`'s standard
 /// `ConfigBuilder::with_client_auth_cert` path -- which would hand the key to the configured
-/// `CryptoProvider`'s `KeyProvider::load_private_key()` (`ring`, here) and leave a second,
-/// unlocked, never-zeroized copy of the secret parsed into `ring`'s own key representation for
+/// `CryptoProvider`'s `KeyProvider::load_private_key()` (`aws-lc-rs`, here) and leave a second,
+/// unlocked, never-zeroized copy of the secret parsed into `aws-lc-rs`'s own key representation for
 /// as long as the resulting config is in use.
 ///
 /// Each signature reconstructs an `ed25519_dalek::SigningKey` from the mlocked seed for the
@@ -149,7 +149,7 @@ struct TpuIdentityInner {
 ///
 /// The private key is signed with directly out of a dedicated, mlocked [`KeypairMaterial`]
 /// (see [`MlockedSigningKey`]) -- it never passes through `rustls`'s standard certificate-key
-/// loading path, so no copy of it ever ends up unprotected inside `ring`'s internals. The DER
+/// loading path, so no copy of it ever ends up unprotected inside `aws-lc-rs`'s internals. The DER
 /// encoding of the key is also written directly into that same mlocked buffer by our own
 /// [`new_dummy_x509_certificate`] (rather than `solana-tls-utils`'s, which would allocate and
 /// return it in an ordinary, unlocked `Vec`), so the secret never exists outside mlocked memory
@@ -773,13 +773,13 @@ mod test {
     /// Ed25519 signing is deterministic (RFC 8032): for the same key and message, any
     /// spec-compliant implementation must produce the exact same signature bytes. This checks
     /// that our [`MlockedSigningKey`] (backed by `ed25519-dalek`) agrees byte-for-byte with
-    /// `ring`'s own EdDSA signer -- the same one `rustls`'s standard
+    /// `aws-lc-rs`'s own EdDSA signer -- the same one `rustls`'s standard
     /// `ConfigBuilder::with_client_auth_cert` path would have used had we gone through
     /// `KeyProvider::load_private_key()` instead of supplying our own `SigningKey`. In other
     /// words: our signer is cryptographically equivalent to the "normal" path, just with the
     /// secret kept in mlocked memory throughout.
     #[test]
-    fn signing_key_matches_ring_eddsa_signer() {
+    fn signing_key_matches_aws_lc_rs_eddsa_signer() {
         let keypair = Keypair::new();
 
         let mut cert_der_bytes = Vec::<u8>::with_capacity(CERT_TOTAL_LEN);
@@ -800,19 +800,21 @@ mod test {
             .expect("our signing key should support ED25519");
 
         let pkcs8_key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8_der_bytes.into_vec());
-        let ring_signing_key = rustls::crypto::ring::sign::any_eddsa_type(&pkcs8_key_der)
-            .expect("ring should load our PKCS8-encoded Ed25519 key");
-        let ring_signer = ring_signing_key
+        let aws_lc_signing_key = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&pkcs8_key_der)
+            .expect("aws-lc-rs should load our PKCS8-encoded Ed25519 key");
+        let aws_lc_signer = aws_lc_signing_key
             .choose_scheme(&[SignatureScheme::ED25519])
-            .expect("ring signing key should support ED25519");
+            .expect("aws-lc-rs signing key should support ED25519");
 
         let message = b"some handshake transcript bytes to sign";
         let our_signature = our_signer.sign(message).expect("our signer should sign");
-        let ring_signature = ring_signer.sign(message).expect("ring signer should sign");
+        let aws_lc_signature = aws_lc_signer
+            .sign(message)
+            .expect("aws-lc-rs signer should sign");
 
         assert_eq!(
-            our_signature, ring_signature,
-            "our Ed25519 signature differs from ring's for the same key and message"
+            our_signature, aws_lc_signature,
+            "our Ed25519 signature differs from aws-lc-rs's for the same key and message"
         );
     }
 
