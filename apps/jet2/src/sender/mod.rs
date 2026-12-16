@@ -147,7 +147,7 @@ impl DedupBucket {
 }
 
 /// What the sender remembers about one payload in flight in jetz, to describe its
-/// completion to the trace drains. Indexed by [`jetz::PayloadSlotId::index`].
+/// completion to the trace drain. Indexed by [`jetz::PayloadSlotId::index`].
 ///
 /// # Examples
 ///
@@ -206,7 +206,7 @@ impl PayloadInfo {
     ///
     /// # Returns
     ///
-    /// The record, as the trace drains read it.
+    /// The record, as the trace drain reads it.
     fn trace_record(&self, event: TraceEvent) -> TraceRecord {
         TraceRecord {
             info: JetTxnInfo {

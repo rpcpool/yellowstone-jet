@@ -3,13 +3,13 @@
 //!
 //! ```text
 //! tokio (ported jet code)   geyser slots/blockhashes, leader schedule, cluster nodes, shield,
-//!                           trace drains (Lewis / HTTP)
+//!                           HTTP trace drain (ClickHouse)
 //! ingress thread            jet-http: JSON-RPC sendTransaction, /api/v1/transactions,
 //!                           /api/v1/send-via-tip ──requests link──┐
 //! admin thread              jet-http: identity, min tip, /health, /metrics ──identities link──┤
 //! sender thread             expiry, dedup, fanout, policies, connection window ◄───────────┘
 //!                           jetz client ──► jetz process (net-rx / quic / net-tx)
-//!                           ──traces ring──► trace forwarder (tokio) ──► drains
+//!                           ──traces ring──► trace forwarder (tokio) ──► drain
 //! ```
 //!
 //! Each thread is its own module. Every object a thread uses is placed by the plan

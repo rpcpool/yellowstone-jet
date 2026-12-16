@@ -394,11 +394,11 @@ pub struct IdentityChange {
     pub pubkey: Pubkey,
 }
 
-/// What happened to one transaction sent to one leader, for the trace drains (Lewis or the
-/// HTTP transaction trace drain).
+/// What happened to one transaction sent to one leader, for jet's HTTP transaction trace
+/// drain.
 #[derive(Debug, Clone, Copy)]
 pub struct TraceRecord {
-    /// The transaction, as the drains know it.
+    /// The transaction, as the drain knows it.
     pub info: JetTxnInfo,
     /// The leader it was meant for.
     pub leader: Pubkey,

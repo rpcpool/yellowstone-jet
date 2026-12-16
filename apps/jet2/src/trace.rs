@@ -1,20 +1,20 @@
 //! The trace forwarder: a tokio task that moves the sender thread's [`TraceRecord`]s from
-//! the trace ring to jet's trace drains (Lewis or the HTTP transaction trace drain).
+//! the trace ring to jet's HTTP transaction trace drain, which writes them to ClickHouse.
 //!
 //! ```ignore
 //! let (sink, drain_input) = tokio::sync::mpsc::unbounded_channel();
-//! // `drain_input` feeds `create_lewis_pipeline` or `HttpTxnTraceDrain`, as in jet.
+//! // `drain_input` feeds `HttpTxnTraceDrain`, as in jet.
 //! tokio::spawn(trace::forward(trace_consumer, sink, cancel.child_token()));
 //! ```
 //!
 //! # Contract
 //!
 //! - **Each record becomes one [`TpuSenderResponse`]** ([`to_response`]), the one jet's
-//!   TPU client emits for the same outcome, so each drain records it as it records jet's:
+//!   TPU client emits for the same outcome, so the drain records it as it records jet's:
 //!   `TxSent` when the leader acknowledged it; `TxDrop` when it was never sent (no ready
 //!   connection is jet's [`TxDropReason::RemotePeerUnreachable`], no free payload slot its
 //!   [`TxDropReason::RateLimited`]); `TxFailed` when a send was attempted and lost. Its
-//!   transaction info is the record's [`JetTxnInfo`], which is what the drains downcast to.
+//!   transaction info is the record's [`JetTxnInfo`], which is what the drain downcasts to.
 //! - **The forwarder never refuses the sender:** the sender thread counts a full ring as a
 //!   dropped record ([`trace_record_dropped`](crate::metrics::trace_record_dropped)); this
 //!   task only empties the ring, every 5 ms.
@@ -49,11 +49,11 @@ const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_RECORDS_PER_TICK: usize = 4096;
 
 /// The attempt count of the one transaction in a [`TxDrop`] built by [`to_response`]: the
-/// count jet's TPU client gives a transaction dropped before its first send (both drains
-/// ignore it).
+/// count jet's TPU client gives a transaction dropped before its first send (the drain
+/// ignores it).
 const DROPPED_TXN_ATTEMPTS: usize = 1;
 
-/// Converts a trace record into the response jet's trace drains consume.
+/// Converts a trace record into the response jet's HTTP trace drain consumes.
 ///
 /// [`forward`] calls it for every record; call it directly only to feed a drain some other
 /// way.
@@ -132,7 +132,7 @@ fn dropped(
     info: Option<TpuSenderTxnInfo>,
     drop_reason: TxDropReason,
 ) -> TpuSenderResponse {
-    // The drains read only the transaction's info; an empty owner avoids copying the wire,
+    // The drain reads only the transaction's info; an empty owner avoids copying the wire,
     // which the trace record does not carry anyway.
     let txn = TpuSenderTxn::from_owned(record.leader, [0u8; 0], info);
     TpuSenderResponse::TxDrop(TxDrop {
@@ -142,11 +142,11 @@ fn dropped(
     })
 }
 
-/// Moves trace records from the sender thread's trace ring to the trace drains until
-/// cancelled or until the drains are gone.
+/// Moves trace records from the sender thread's trace ring to the HTTP trace drain until
+/// cancelled or until the drain is gone.
 ///
 /// Spawn it once on tokio, with the consuming end of the trace ring and the sending end
-/// of the channel jet's Lewis pipeline or HTTP trace drain reads.
+/// of the channel jet's HTTP trace drain reads.
 ///
 /// # Arguments
 ///
@@ -274,17 +274,6 @@ mod tests {
         drop_reason: Option<&'static str>,
     }
 
-    /// What jet's Lewis adapter (`apps/jet/src/grpc_lewis.rs`, `handle_gateway_response`)
-    /// puts in one event, minus the timestamp and jet id.
-    #[derive(Debug, PartialEq, Eq)]
-    struct LewisEvent {
-        signature: Signature,
-        validator: Pubkey,
-        tpu_addr: Option<SocketAddr>,
-        slot: u64,
-        error: Option<String>,
-    }
-
     /// Reads `response` with the field reads of jet's HTTP trace drain: the same variants,
     /// the same `info` downcast (entries whose info is not a [`JetTxnInfo`] are skipped),
     /// and the same fields per state.
@@ -370,78 +359,6 @@ mod tests {
         }
     }
 
-    /// Reads `response` with the field reads of jet's Lewis adapter: the same variants, the
-    /// same `info` downcast (entries whose info is not a [`JetTxnInfo`] are skipped), and the
-    /// same fields per variant.
-    ///
-    /// # Arguments
-    ///
-    /// * `response` - The response to read.
-    ///
-    /// # Returns
-    ///
-    /// One event per transaction the adapter would send.
-    fn lewis_events(response: &TpuSenderResponse) -> Vec<LewisEvent> {
-        let event = |info: &JetTxnInfo, validator, tpu_addr, error| LewisEvent {
-            signature: info.signature,
-            validator,
-            tpu_addr,
-            slot: info.send_at_slot,
-            error,
-        };
-        match response {
-            TpuSenderResponse::TxSent(sent) => sent
-                .info
-                .as_ref()
-                .and_then(|info| info.downcast_ref::<JetTxnInfo>())
-                .map(|info| {
-                    event(
-                        info,
-                        sent.remote_peer_identity,
-                        Some(sent.remote_peer_addr),
-                        None,
-                    )
-                })
-                .into_iter()
-                .collect(),
-            TpuSenderResponse::TxFailed(failed) => failed
-                .info
-                .as_ref()
-                .and_then(|info| info.downcast_ref::<JetTxnInfo>())
-                .map(|info| {
-                    event(
-                        info,
-                        failed.remote_peer_identity,
-                        Some(failed.remote_peer_addr),
-                        Some(failed.failure_reason.clone()),
-                    )
-                })
-                .into_iter()
-                .collect(),
-            TpuSenderResponse::TxDrop(drop) => {
-                // Lewis records the reason's `Display`, not its `as_str`.
-                let drop_reason = drop.drop_reason.to_string();
-                drop.dropped_tx_vec
-                    .iter()
-                    .filter_map(|(dropped_txn, _attempt_count)| {
-                        dropped_txn
-                            .info
-                            .as_ref()
-                            .and_then(|info| info.downcast_ref::<JetTxnInfo>())
-                    })
-                    .map(|info| {
-                        event(
-                            info,
-                            drop.remote_peer_identity,
-                            None,
-                            Some(drop_reason.clone()),
-                        )
-                    })
-                    .collect()
-            }
-        }
-    }
-
     /// Builds the [`TxDrop`] jet's TPU client emits when it drops one transaction for
     /// `record.leader`, as `crates/tpu-client/src/core.rs` does for a full per-leader queue
     /// (`VecDeque::from([(tx, 1)])`), with real wire bytes.
@@ -453,7 +370,7 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// The response jet would hand its drains.
+    /// The response jet would hand its drain.
     fn jet_drop(record: &TraceRecord, drop_reason: TxDropReason) -> TpuSenderResponse {
         let txn = TpuSenderTxn::from_owned(
             record.leader,
@@ -512,7 +429,7 @@ mod tests {
         }
     }
 
-    /// Reads the [`JetTxnInfo`] out of `response` the way jet's drains do: by downcasting
+    /// Reads the [`JetTxnInfo`] out of `response` the way jet's drain does: by downcasting
     /// its `info`.
     ///
     /// # Arguments
@@ -657,51 +574,26 @@ mod tests {
     }
 
     #[test]
-    fn lewis_records_a_drop_as_jet_s_drop() {
-        for (event, drop_reason) in DROPPED_EVENTS {
-            let record = record(5, event);
-            let events = lewis_events(&to_response(&record));
-            assert_eq!(
-                events,
-                [LewisEvent {
-                    signature: record.info.signature,
-                    validator: record.leader,
-                    tpu_addr: None,
-                    slot: record.info.send_at_slot,
-                    error: Some(drop_reason.to_string()),
-                }],
-                "{event:?}"
-            );
-            assert_eq!(
-                events,
-                lewis_events(&jet_drop(&record, drop_reason)),
-                "{event:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_drains_record_a_lost_send_as_failed_with_the_leader_address() {
+    fn the_http_drain_records_a_lost_send_as_failed_with_the_leader_address() {
         for event in FAILED_EVENTS {
             let record = record(6, event);
             let response = to_response(&record);
             let TpuSenderResponse::TxFailed(failed) = &response else {
                 panic!("expected TxFailed for {event:?}, got {response:?}");
             };
-            let entries = http_drain_entries(&response);
-            assert_eq!(entries.len(), 1, "{event:?}");
-            assert_eq!(entries[0].state, "failed", "{event:?}");
-            assert_eq!(entries[0].error_msg.as_ref(), Some(&failed.failure_reason));
-            assert_eq!(entries[0].remote_peer_addr, Some(record.leader_addr));
-            assert_eq!(entries[0].drop_reason, None, "{event:?}");
             assert_eq!(
-                lewis_events(&response),
-                [LewisEvent {
+                http_drain_entries(&response),
+                [HttpTraceEntry {
                     signature: record.info.signature,
-                    validator: record.leader,
-                    tpu_addr: Some(record.leader_addr),
-                    slot: record.info.send_at_slot,
-                    error: Some(failed.failure_reason.clone()),
+                    send_at_slot: record.info.send_at_slot,
+                    x_request_id: record.info.x_request_id,
+                    x_subscription_id: record.info.x_subscription_id,
+                    signer: record.info.signer,
+                    state: "failed",
+                    error_msg: Some(failed.failure_reason.clone()),
+                    remote_peer_identity: record.leader,
+                    remote_peer_addr: Some(record.leader_addr),
+                    drop_reason: None,
                 }],
                 "{event:?}"
             );
@@ -709,22 +601,21 @@ mod tests {
     }
 
     #[test]
-    fn the_drains_record_an_ack_as_sent_with_the_leader_address() {
+    fn the_http_drain_records_an_ack_as_sent_with_the_leader_address() {
         let record = record(7, TraceEvent::Acked);
-        let response = to_response(&record);
-        let entries = http_drain_entries(&response);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].state, "sent");
-        assert_eq!(entries[0].error_msg, None);
-        assert_eq!(entries[0].remote_peer_addr, Some(record.leader_addr));
         assert_eq!(
-            lewis_events(&response),
-            [LewisEvent {
+            http_drain_entries(&to_response(&record)),
+            [HttpTraceEntry {
                 signature: record.info.signature,
-                validator: record.leader,
-                tpu_addr: Some(record.leader_addr),
-                slot: record.info.send_at_slot,
-                error: None,
+                send_at_slot: record.info.send_at_slot,
+                x_request_id: record.info.x_request_id,
+                x_subscription_id: record.info.x_subscription_id,
+                signer: record.info.signer,
+                state: "sent",
+                error_msg: None,
+                remote_peer_identity: record.leader,
+                remote_peer_addr: Some(record.leader_addr),
+                drop_reason: None,
             }]
         );
     }

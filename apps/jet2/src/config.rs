@@ -9,7 +9,7 @@
 //! ```yaml
 //! jet2:
 //!   leader_window: 10        # distinct upcoming leaders kept connected
-//!   tokio_worker_threads: 1  # threads for geyser, RPC, Shield and the trace drains
+//!   tokio_worker_threads: 1  # threads for geyser, RPC, Shield and the trace drain
 //!   request_slots: 1024      # transactions waiting between ingress and sender
 //!   jetz:
 //!     payload_slots: 4096    # transactions in flight inside jetz
@@ -20,7 +20,7 @@ use {
     std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf},
     yellowstone_jet::{
         config::{
-            ConfigIdentity, ConfigLewisEvents, ConfigListenAdmin, ConfigListenSolanaLike,
+            ConfigIdentity, ConfigListenAdmin, ConfigListenSolanaLike,
             ConfigSendTransactionService, ConfigTracing, ConfigUpstream,
         },
         txn_trace_drain::HttpTxnTraceDrainConfig,
@@ -50,9 +50,6 @@ pub struct ConfigJet2 {
     /// Fanout: how many upcoming leaders get each transaction, and extra destinations.
     #[serde(default)]
     pub send_transaction_service: Option<ConfigSendTransactionService>,
-    /// Send per-transaction outcomes to Lewis.
-    #[serde(default)]
-    pub lewis_events: Option<ConfigLewisEvents>,
     /// Send per-transaction outcomes to an HTTP trace drain.
     #[serde(default)]
     pub http_txn_trace_drain: Option<HttpTxnTraceDrainConfig>,
@@ -105,7 +102,7 @@ pub struct ConfigThreads {
     /// it are dropped and counted.
     pub trace_ring_depth: u32,
     /// Worker threads of the tokio runtime, which runs only jet's upstream code (geyser,
-    /// RPC, Shield) and the trace drains. One is enough without a trace drain; with one under
+    /// RPC, Shield) and the trace drain. One is enough without a trace drain; with one under
     /// heavy load, a second keeps geyser's slot updates on time.
     pub tokio_worker_threads: NonZeroUsize,
     /// The QUIC client.

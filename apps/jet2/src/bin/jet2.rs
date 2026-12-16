@@ -53,7 +53,6 @@ use {
         blockhash_queue::{BlockHeightService, BlockhashQueue},
         cluster_tpu_info::{ClusterTpuInfo, ClusterTpuInfoProvider},
         grpc_geyser::{GeyserStreams, GeyserSubscriber},
-        grpc_lewis::create_lewis_pipeline,
         metrics::jet as jet_metrics,
         rpc::admin::TpuActivityTracker,
         setup_tracing,
@@ -161,10 +160,6 @@ struct Upstream {
 /// # Errors
 ///
 /// When the policy store cannot start.
-///
-/// # Panics
-///
-/// When both a Lewis pipeline and an HTTP trace drain are configured, as jet does.
 async fn start_upstream(
     config: &ConfigJet2,
     tasks: &mut JoinSet<&'static str>,
@@ -195,39 +190,21 @@ async fn start_upstream(
     )
     .await;
 
-    let trace_sink = match (&config.http_txn_trace_drain, &config.lewis_events) {
-        (None, None) => None,
-        (None, Some(lewis_config)) => {
-            let (sink, records) = tokio::sync::mpsc::unbounded_channel();
-            let lewis =
-                create_lewis_pipeline(lewis_config.clone(), UnboundedReceiverStream::new(records));
-            tasks.spawn(lewis.map(|result| {
-                if let Err(e) = result {
-                    error!("Lewis client error: {e}");
-                }
-                "lewis_client"
-            }));
-            Some(sink)
-        }
-        (Some(drain_config), None) => {
-            let (sink, records) = tokio::sync::mpsc::unbounded_channel();
-            let drain = HttpTxnTraceDrain::with_config(
-                UnboundedReceiverStream::new(records),
-                cluster_tpu_info.clone(),
-                drain_config.clone(),
-            );
-            tasks.spawn(async move {
-                if let Err(e) = drain.await {
-                    error!("HTTP txn trace drain error: {e}");
-                }
-                "http_txn_trace_drain"
-            });
-            Some(sink)
-        }
-        (Some(_), Some(_)) => {
-            panic!("http_txn_trace_drain and lewis_events cannot be used together")
-        }
-    };
+    let trace_sink = config.http_txn_trace_drain.as_ref().map(|drain_config| {
+        let (sink, records) = tokio::sync::mpsc::unbounded_channel();
+        let drain = HttpTxnTraceDrain::with_config(
+            UnboundedReceiverStream::new(records),
+            cluster_tpu_info.clone(),
+            drain_config.clone(),
+        );
+        tasks.spawn(async move {
+            if let Err(e) = drain.await {
+                error!("HTTP txn trace drain error: {e}");
+            }
+            "http_txn_trace_drain"
+        });
+        sink
+    });
 
     tasks.spawn(async move {
         geyser_handle
@@ -463,8 +440,8 @@ fn run(
     Ok(())
 }
 
-/// Validates what can be checked without connecting anywhere: the trace drains, the sizes
-/// of every object the plan places, and jetz's config. `--check` runs it, and so does startup, before
+/// Validates what can be checked without connecting anywhere: the sizes of every object
+/// the plan places, and jetz's config. `--check` runs it, and so does startup, before
 /// any connection is made.
 ///
 /// # Arguments
@@ -473,12 +450,8 @@ fn run(
 ///
 /// # Errors
 ///
-/// When both trace drains are configured, or a size or a jetz field is out of range.
+/// When a size or a jetz field is out of range.
 fn check(config: &ConfigJet2) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        config.http_txn_trace_drain.is_none() || config.lewis_events.is_none(),
-        "http_txn_trace_drain and lewis_events cannot be used together"
-    );
     Plan::new(plan_params(config)?).context("jet2 section: invalid sizes")?;
     build_jetz_config(config)?;
     Ok(())
@@ -499,7 +472,7 @@ fn check(config: &ConfigJet2) -> anyhow::Result<()> {
 /// When there are more extra fanout destinations than fit a `u32`.
 fn plan_params(config: &ConfigJet2) -> anyhow::Result<PlanParams> {
     let threads = &config.jet2;
-    let traces = config.http_txn_trace_drain.is_some() || config.lewis_events.is_some();
+    let traces = config.http_txn_trace_drain.is_some();
     Ok(PlanParams {
         ingress_server: ServerParams {
             max_connections: threads.max_http_connections,
