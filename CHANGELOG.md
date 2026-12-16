@@ -10,14 +10,27 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+## [19.0.0]
+
+Ships `yellowstone-jet-tpu-client` 0.9.0.
+
 ### Breaking
 
-- Dropped custom Solana RPC patches. Jet now uses upstream Solana crates directly.
-- Removed `proxy_sanitize_check` and `skip_sanitize` since `sanitizeTransaction` was only available through the patches.
-- Removed `proxy_preflight_check`. Transactions with `skip_preflight: false` are now rejected with an error.
-- `TransactionHandler` no longer needs an RPC client.
-- Proto field `TransactionConfig.skip_sanitize` (field 2) is now reserved.
-- `tpu_port` now defaults to `normal` instead of `forwards`. Agave 4.3 with Alpenglow drops forwards-port packets that reach a leader before its block starts. Set `tpu_port: forwards` to keep the old behavior.
+- `tpu_port` now defaults to `normal` instead of `forwards`. Agave 4.3 with Alpenglow drops forwards-port packets that reach a leader before its block starts. Set `tpu_port: forwards` to keep the old behavior [#187](https://github.com/rpcpool/yellowstone-jet/pull/187).
+
+### Features
+
+- New `http_txn_trace_drain.reconnect_attempts` setting (default `3`). See the fix below [#197](https://github.com/rpcpool/yellowstone-jet/pull/197).
+
+### Fixes
+
+- The HTTP txn trace drain no longer stops at the first transport error (no HTTP response). It drops the failed payload and tries to reconnect up to `reconnect_attempts` times, after 100ms, 1s, then 10s for each later attempt. Each attempt POSTs an empty body, and any HTTP response ends the reconnection. No payload is ever resent. While it reconnects, the drain drops new traces and logs how many it dropped, failed payload included. Payloads already queued are sent once the endpoint answers. After the last failed attempt the drain stops with the error, as before. Set `reconnect_attempts: 0` to stop at the first transport error [#197](https://github.com/rpcpool/yellowstone-jet/pull/197).
+
+### Misc
+
+- Rust toolchain 1.99.1.
+- Jet and `yellowstone-jet-tpu-client` build their TLS crypto provider from `aws-lc-rs` instead of `ring`. `rustls` 0.23.49 deprecates the `ring` provider. Key exchange stays limited to X25519.
+- Upgraded dependencies: `tikv-jemallocator` 0.7 to 0.8, and `cargo update` for the rest. The Agave client crates stay at 4.3.2: from 4.4 on they use `solana-account` 5, which `yellowstone-shield-store` 0.11.0 does not compile with.
 
 ## [18.1.1]
 
@@ -87,6 +100,11 @@ Ships `yellowstone-jet-tpu-client` 0.8.0.
 
 ### Breaking
 
+- Dropped custom Solana RPC patches. Jet now uses upstream Solana crates directly.
+- Removed `proxy_sanitize_check` and `skip_sanitize` since `sanitizeTransaction` was only available through the patches.
+- Removed `proxy_preflight_check`. Transactions with `skip_preflight: false` are now rejected with an error.
+- `TransactionHandler` no longer needs an RPC client.
+- Proto field `TransactionConfig.skip_sanitize` (field 2) is now reserved.
 - Removed the `simd-0296` cargo feature from both `yellowstone-jet` and
   `yellowstone-jet-tpu-client`. SIMD-0296's 4096-byte transaction size is now always used
   (`PACKET_DATA_SIZE`, and jet's base58/base64 length checks). You can no longer build for a

@@ -60,7 +60,7 @@ serde = "1.0.215"
 serde_json = "1.0.116"
 serde_yaml = "0.9.25"
 thiserror = "2.0.17"
-tikv-jemallocator = "0.7.0"
+tikv-jemallocator = "0.8.0"
 tokio = "1.48.0"
 tokio-stream = "0.1.15"
 tokio-util = "0.7.16"
@@ -116,7 +116,7 @@ wincode = "0.6.0"
 yellowstone-fumarole-client = "0.9.0"
 yellowstone-grpc-client = "15.0.0"
 yellowstone-grpc-proto = "14.0.1"
-yellowstone-jet-tpu-client = { path = "crates/tpu-client", version = "0.8.2", default-features = false }
+yellowstone-jet-tpu-client = { path = "crates/tpu-client", version = "0.9.0", default-features = false }
 yellowstone-shield-store = "0.11.0"
 
 [workspace.lints.clippy]

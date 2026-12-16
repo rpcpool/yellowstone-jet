@@ -101,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
 
     let burst_min = config.burst_min.max(1);
     let burst_max = config.burst_max.max(burst_min);
-    let max_ndjson_len = config.drain.max_ndjson_len;
+    let max_ndjson_len = config.drain.ndjson.max_ndjson_len;
 
     let count = config.count;
     let interval = Duration::from_millis(config.interval_ms);
