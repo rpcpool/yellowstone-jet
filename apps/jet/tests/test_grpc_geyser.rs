@@ -1,5 +1,5 @@
 use {
-    futures::{StreamExt, stream},
+    futures::{Stream, StreamExt, stream},
     solana_clock::Slot,
     solana_hash::Hash,
     std::time::Duration,
@@ -62,6 +62,18 @@ const fn create_ping() -> SubscribeUpdate {
         filters: vec![],
         created_at: None,
     }
+}
+
+/// Yields each message after its delay.
+fn timed_stream(
+    items: Vec<(Duration, SubscribeUpdate)>,
+) -> impl Stream<Item = Result<SubscribeUpdate, Status>> + Unpin {
+    stream::iter(items)
+        .then(|(delay, msg)| async move {
+            tokio::time::sleep(delay).await;
+            Ok(msg)
+        })
+        .boxed()
 }
 
 #[tokio::test]
@@ -349,15 +361,82 @@ async fn test_pings_do_not_reset_slot_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_slot_update_resets_idle_timeout() {
+async fn test_processed_block_resets_idle_timeout() {
     let (slots_tx, _) = broadcast::channel(100);
     let (block_meta_tx, _) = broadcast::channel(100);
 
-    // Two slot updates, each just inside the idle timeout, then the stream ends.
+    // Two processed blocks, each just inside the idle timeout, then the stream ends.
+    // Block meta and the processed status can arrive in either order.
     let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
-    let stream = stream::iter(1..=2)
-        .then(move |slot| async move {
-            tokio::time::sleep(gap).await;
+    let stream = timed_stream(vec![
+        (gap, create_block_meta(1, Some(1))),
+        (
+            Duration::ZERO,
+            create_slot_update(1, SlotStatus::SlotProcessed as i32),
+        ),
+        (gap, create_slot_update(2, SlotStatus::SlotProcessed as i32)),
+        (Duration::ZERO, create_block_meta(2, Some(2))),
+    ]);
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::StreamEnded => {}
+        e => panic!("Expected StreamEnded, got {e:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_shred_updates_do_not_reset_slot_idle_timeout() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _) = broadcast::channel(100);
+
+    // Replay has stopped: shred updates still arrive for new slots, but no slot is processed.
+    // The stream runs for 10s, so the watchdog must fire before it ends.
+    let stream = stream::iter(1u64..=50)
+        .then(|slot| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let status = if slot % 2 == 0 {
+                SlotStatus::SlotCompleted
+            } else {
+                SlotStatus::SlotFirstShredReceived
+            };
+            Ok(create_slot_update(slot, status as i32))
+        })
+        .boxed();
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
+        e => panic!("Expected SlotIdle, got {e:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_processed_slot_without_block_meta_does_not_reset_slot_idle_timeout() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _) = broadcast::channel(100);
+
+    // Processed slots arrive without block meta, so the blockhash queue does not advance.
+    // The stream runs for 10s, so the watchdog must fire before it ends.
+    let stream = stream::iter(1u64..=50)
+        .then(|slot| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(create_slot_update(slot, SlotStatus::SlotProcessed as i32))
         })
         .boxed();
@@ -372,7 +451,38 @@ async fn test_slot_update_resets_idle_timeout() {
     .await;
 
     match result.unwrap_err() {
-        GeyserError::StreamEnded => {}
-        e => panic!("Expected StreamEnded, got {e:?}"),
+        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
+        e => panic!("Expected SlotIdle, got {e:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_repeated_processed_slot_does_not_reset_slot_idle_timeout() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _) = broadcast::channel(100);
+
+    // One processed block, then the same slot for 10s: the processed slot does not advance.
+    let initial = stream::iter([
+        Ok(create_block_meta(1, Some(1))),
+        Ok(create_slot_update(1, SlotStatus::SlotProcessed as i32)),
+    ]);
+    let repeats = stream::iter(0..50).then(|_| async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(create_slot_update(1, SlotStatus::SlotProcessed as i32))
+    });
+    let stream = initial.chain(repeats).boxed();
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
+        e => panic!("Expected SlotIdle, got {e:?}"),
     }
 }
