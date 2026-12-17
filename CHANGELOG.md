@@ -32,6 +32,10 @@ Ships `yellowstone-jet-tpu-client` 0.9.0.
 - Jet and `yellowstone-jet-tpu-client` build their TLS crypto provider from `aws-lc-rs` instead of `ring`. `rustls` 0.23.49 deprecates the `ring` provider. Key exchange stays limited to X25519.
 - Upgraded dependencies: `tikv-jemallocator` 0.7 to 0.8, and `cargo update` for the rest. The Agave client crates stay at 4.3.2: from 4.4 on they use `solana-account` 5, which `yellowstone-shield-store` 0.11.0 does not compile with.
 
+### Security
+
+- The HTTP endpoint `/api/v1/transactions` limits the request body to 6618 bytes and returns `413 Payload Too Large` above it. Before, it read the whole body into memory before it checked the transaction size [#194](https://github.com/rpcpool/yellowstone-jet/pull/194).
+
 ## [18.1.1]
 
 Ships `yellowstone-jet-tpu-client` 0.8.2.
