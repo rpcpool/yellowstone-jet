@@ -59,8 +59,11 @@ pub enum GeyserError {
     #[error("gRPC stream ended unexpectedly")]
     StreamEnded,
 
-    #[error("gRPC stream sent no new processed block for {0:?}")]
+    #[error("gRPC stream received no slot update for {0:?}")]
     SlotIdle(Duration),
+
+    #[error("gRPC stream sent no new processed block for {0:?}")]
+    BlockIdle(Duration),
 
     #[error("Channel send failed: {channel}")]
     ChannelSendFailed { channel: &'static str },
@@ -124,7 +127,7 @@ impl SlotTrackingInfo {
         self.statuses_seen.contains(&status)
     }
 
-    /// Broadcasts the metadata and returns true if the send resets the watchdog.
+    /// Broadcasts the metadata and returns true if the send resets the block idle timer.
     fn send_block_meta(
         &mut self,
         slot: Slot,
@@ -251,6 +254,7 @@ impl GeyserSubscriber {
         let endpoint = primary_grpc.endpoint;
         let x_token = primary_grpc.x_token;
         let slot_idle_timeout = primary_grpc.slot_idle_timeout;
+        let block_idle_timeout = primary_grpc.block_idle_timeout;
         let mut failed_attempts = 0;
 
         loop {
@@ -307,13 +311,20 @@ impl GeyserSubscriber {
                 &slots_tx,
                 &block_meta_tx,
                 slot_idle_timeout,
+                block_idle_timeout,
                 cancellation_token.clone(),
             )
             .await
             {
                 if matches!(e, GeyserError::SlotIdle(_)) {
                     error!(
-                        "Slot idle timeout reached ({endpoint}): no new processed block, will abort geyser stream, most likely the RPC node stopped replay"
+                        "Slot idle timeout reached ({endpoint}), will abort geyser stream, most likely an issue in the RPC node"
+                    );
+                    return Err(e);
+                }
+                if matches!(e, GeyserError::BlockIdle(_)) {
+                    error!(
+                        "Block idle timeout reached ({endpoint}): no new processed block, will abort geyser stream, most likely the RPC node stopped replay"
                     );
                     return Err(e);
                 }
@@ -325,13 +336,18 @@ impl GeyserSubscriber {
         }
     }
 
-    /// Returns `SlotIdle` if no slot at or above the highest finalized slot broadcasts
-    /// its first processed block within `slot_idle_timeout`.
+    /*
+     * Core stream processing logic - processes until stream ends.
+     * Shutdown is handled in the outer loop between reconnections.
+     * Returns `SlotIdle` if no slot update arrives within `slot_idle_timeout`,
+     * even if server pings still arrive (slots normally arrive every ~400ms).
+     */
     pub async fn process_grpc_stream<S>(
         mut stream: S,
         slots_tx: &broadcast::Sender<SlotUpdateWithStatus>,
         block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
         slot_idle_timeout: Duration,
+        block_idle_timeout: Duration,
         cancellation_token: CancellationToken,
     ) -> Result<()>
     where
@@ -339,7 +355,8 @@ impl GeyserSubscriber {
     {
         let mut slot_tracking = SlotTracker::default();
         let slot_idle = time::sleep(slot_idle_timeout);
-        tokio::pin!(slot_idle);
+        let block_idle = time::sleep(block_idle_timeout);
+        tokio::pin!(slot_idle, block_idle);
 
         loop {
             tokio::select! {
@@ -352,6 +369,9 @@ impl GeyserSubscriber {
                 message = stream.next() => {
                     match message {
                         Some(Ok(msg)) => {
+                            if matches!(msg.update_oneof, Some(UpdateOneof::Slot(_))) {
+                                slot_idle.as_mut().reset(time::Instant::now() + slot_idle_timeout);
+                            }
                             let new_processed_block = Self::handle_grpc_message(
                                 msg,
                                 &mut slot_tracking,
@@ -360,7 +380,7 @@ impl GeyserSubscriber {
                             )
                             .await?;
                             if new_processed_block {
-                                slot_idle.as_mut().reset(time::Instant::now() + slot_idle_timeout);
+                                block_idle.as_mut().reset(time::Instant::now() + block_idle_timeout);
                             }
                         }
                         Some(Err(error)) => {
@@ -375,11 +395,15 @@ impl GeyserSubscriber {
                 () = &mut slot_idle => {
                     return Err(GeyserError::SlotIdle(slot_idle_timeout));
                 }
+
+                () = &mut block_idle => {
+                    return Err(GeyserError::BlockIdle(block_idle_timeout));
+                }
             }
         }
     }
 
-    /// Returns true when the message resets the watchdog.
+    /// Returns true when the message resets the block idle timer.
     async fn handle_grpc_message(
         msg: SubscribeUpdate,
         slot_tracking: &mut SlotTracker,

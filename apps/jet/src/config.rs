@@ -260,13 +260,20 @@ pub struct ConfigUpstreamGrpc {
     /// Optional token for access to gRPC
     pub x_token: Option<String>,
 
-    /// Shut down after this long without a new processed block at or above the highest finalized slot.
-    /// Only the first successful broadcast per slot counts.
+    /// Reconnect if the stream receives no slot update for this long, even if server pings still arrive
     #[serde(
         default = "ConfigUpstreamGrpc::default_slot_idle_timeout",
         with = "humantime_serde"
     )]
     pub slot_idle_timeout: Duration,
+
+    /// Shut down after this long without a new processed block at or above the highest finalized slot.
+    /// Only the first successful broadcast per slot counts.
+    #[serde(
+        default = "ConfigUpstreamGrpc::default_block_idle_timeout",
+        with = "humantime_serde"
+    )]
+    pub block_idle_timeout: Duration,
 }
 
 impl ConfigUpstreamGrpc {
@@ -275,7 +282,11 @@ impl ConfigUpstreamGrpc {
     }
 
     const fn default_slot_idle_timeout() -> Duration {
-        Duration::from_secs(10)
+        Duration::from_secs(5)
+    }
+
+    const fn default_block_idle_timeout() -> Duration {
+        Duration::from_secs(60)
     }
 }
 

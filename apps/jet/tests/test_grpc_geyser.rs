@@ -19,6 +19,7 @@ use {
 };
 
 const SLOT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const BLOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /*
  * Test helpers to create gRPC messages
@@ -65,6 +66,7 @@ const fn create_ping() -> SubscribeUpdate {
 }
 
 /// Delivers each message after its delay and returns the reason the stream stopped.
+/// The slot idle timeout is long, so only the block idle timeout can fire.
 async fn run_timed_stream(
     items: Vec<(Duration, SubscribeUpdate)>,
     block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
@@ -80,7 +82,8 @@ async fn run_timed_stream(
         stream,
         &slots_tx,
         block_meta_tx,
-        SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT * 10,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await
@@ -110,6 +113,7 @@ async fn test_block_meta_before_slot_update() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -150,6 +154,7 @@ async fn test_non_commitment_status_no_block_meta() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -196,6 +201,7 @@ async fn test_multiple_commitment_statuses() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -250,6 +256,7 @@ async fn test_slot_tracking_cleanup_on_finalized() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -286,6 +293,7 @@ async fn test_stream_error_handling() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -313,6 +321,7 @@ async fn test_invalid_block_meta() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         cancellation_token.clone(),
     )
     .await;
@@ -338,6 +347,7 @@ async fn test_idle_stream_returns_error() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await;
@@ -367,6 +377,7 @@ async fn test_pings_do_not_reset_slot_idle_timeout() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await;
@@ -378,11 +389,41 @@ async fn test_pings_do_not_reset_slot_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_processed_block_resets_idle_timeout() {
+async fn test_slot_update_resets_idle_timeout() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _) = broadcast::channel(100);
+
+    // Two slot updates, each just inside the idle timeout, then the stream ends.
+    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let stream = stream::iter(1..=2)
+        .then(move |slot| async move {
+            tokio::time::sleep(gap).await;
+            Ok(create_slot_update(slot, SlotStatus::SlotProcessed as i32))
+        })
+        .boxed();
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::StreamEnded => {}
+        e => panic!("Expected StreamEnded, got {e:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_processed_block_resets_block_idle_timeout() {
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
 
     // Both arrival orders must reset the timer, even if the metadata also emits a confirmation.
-    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let gap = BLOCK_IDLE_TIMEOUT - Duration::from_secs(1);
     let items = vec![
         (gap, create_block_meta(1, Some(1))),
         (
@@ -403,13 +444,13 @@ async fn test_processed_block_resets_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_shred_updates_do_not_reset_slot_idle_timeout() {
+async fn test_shred_updates_do_not_reset_block_idle_timeout() {
     let (slots_tx, _) = broadcast::channel(100);
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
 
     // Replay has stopped: shred updates still arrive for new slots, but no slot is processed.
-    // The stream runs for 10s, so the watchdog must fire before it ends.
-    let stream = stream::iter(1u64..=50)
+    // The updates keep the slot idle timeout quiet, so the block idle timeout must fire.
+    let stream = stream::iter(1u64..)
         .then(|slot| async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let status = if slot % 2 == 0 {
@@ -426,24 +467,56 @@ async fn test_shred_updates_do_not_reset_slot_idle_timeout() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await;
 
     match result.unwrap_err() {
-        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
-        e => panic!("Expected SlotIdle, got {e:?}"),
+        GeyserError::BlockIdle(timeout) => assert_eq!(timeout, BLOCK_IDLE_TIMEOUT),
+        e => panic!("Expected BlockIdle, got {e:?}"),
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_processed_slot_without_block_meta_does_not_reset_slot_idle_timeout() {
+async fn test_replay_pause_shorter_than_block_idle_timeout_keeps_stream() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
+
+    // Replay pauses for 30s, as it can at an epoch boundary, while shred updates still arrive.
+    let [block, _] = processed_block_orders(1);
+    let shreds = stream::iter(2u64..=151).then(|slot| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(create_slot_update(
+            slot,
+            SlotStatus::SlotFirstShredReceived as i32,
+        ))
+    });
+    let stream = stream::iter(block.map(Ok)).chain(shreds).boxed();
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::StreamEnded => {}
+        e => panic!("Expected StreamEnded, got {e:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_processed_slot_without_block_meta_does_not_reset_block_idle_timeout() {
     let (slots_tx, _) = broadcast::channel(100);
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
 
     // Processed slots arrive without block meta, so the blockhash queue does not advance.
-    // The stream runs for 10s, so the watchdog must fire before it ends.
-    let stream = stream::iter(1u64..=50)
+    let stream = stream::iter(1u64..)
         .then(|slot| async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(create_slot_update(slot, SlotStatus::SlotProcessed as i32))
@@ -455,27 +528,28 @@ async fn test_processed_slot_without_block_meta_does_not_reset_slot_idle_timeout
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await;
 
     match result.unwrap_err() {
-        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
-        e => panic!("Expected SlotIdle, got {e:?}"),
+        GeyserError::BlockIdle(timeout) => assert_eq!(timeout, BLOCK_IDLE_TIMEOUT),
+        e => panic!("Expected BlockIdle, got {e:?}"),
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_repeated_processed_slot_does_not_reset_slot_idle_timeout() {
+async fn test_repeated_processed_slot_does_not_reset_block_idle_timeout() {
     let (slots_tx, _) = broadcast::channel(100);
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
 
-    // One processed block, then the same slot for 10s: the processed slot does not advance.
+    // One processed block, then the same slot again and again: the processed slot does not advance.
     let initial = stream::iter([
         Ok(create_block_meta(1, Some(1))),
         Ok(create_slot_update(1, SlotStatus::SlotProcessed as i32)),
     ]);
-    let repeats = stream::iter(0..50).then(|_| async {
+    let repeats = stream::iter(0..).then(|_| async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(create_slot_update(1, SlotStatus::SlotProcessed as i32))
     });
@@ -486,20 +560,21 @@ async fn test_repeated_processed_slot_does_not_reset_slot_idle_timeout() {
         &slots_tx,
         &block_meta_tx,
         SLOT_IDLE_TIMEOUT,
+        BLOCK_IDLE_TIMEOUT,
         CancellationToken::new(),
     )
     .await;
 
     match result.unwrap_err() {
-        GeyserError::SlotIdle(timeout) => assert_eq!(timeout, SLOT_IDLE_TIMEOUT),
-        e => panic!("Expected SlotIdle, got {e:?}"),
+        GeyserError::BlockIdle(timeout) => assert_eq!(timeout, BLOCK_IDLE_TIMEOUT),
+        e => panic!("Expected BlockIdle, got {e:?}"),
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_replayed_block_below_finalized_does_not_reset_idle_timeout() {
+async fn test_replayed_block_below_finalized_does_not_reset_block_idle_timeout() {
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
-    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let gap = BLOCK_IDLE_TIMEOUT - Duration::from_secs(1);
     let finalized = SlotStatus::SlotFinalized as i32;
 
     for [first, second] in processed_block_orders(10) {
@@ -514,26 +589,26 @@ async fn test_replayed_block_below_finalized_does_not_reset_idle_timeout() {
             (gap, create_ping()),
         ];
         let error = run_timed_stream(items, &block_meta_tx).await;
-        assert!(matches!(error, GeyserError::SlotIdle(_)), "{error:?}");
+        assert!(matches!(error, GeyserError::BlockIdle(_)), "{error:?}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_failed_processed_send_does_not_reset_idle_timeout() {
+async fn test_failed_processed_send_does_not_reset_block_idle_timeout() {
     let (block_meta_tx, _) = broadcast::channel(100);
-    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let gap = BLOCK_IDLE_TIMEOUT - Duration::from_secs(1);
 
     for [first, second] in processed_block_orders(10) {
         let items = vec![(gap, first), (Duration::ZERO, second), (gap, create_ping())];
         let error = run_timed_stream(items, &block_meta_tx).await;
-        assert!(matches!(error, GeyserError::SlotIdle(_)), "{error:?}");
+        assert!(matches!(error, GeyserError::BlockIdle(_)), "{error:?}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_first_successful_retry_resets_idle_timeout() {
+async fn test_first_successful_retry_resets_block_idle_timeout() {
     let (block_meta_tx, _) = broadcast::channel(100);
-    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let gap = BLOCK_IDLE_TIMEOUT - Duration::from_secs(1);
 
     for [first, second] in processed_block_orders(10) {
         let items = vec![
@@ -554,12 +629,12 @@ async fn test_first_successful_retry_resets_idle_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_processed_blocks_below_highest_slot_reset_idle_timeout() {
+async fn test_processed_blocks_below_highest_slot_reset_block_idle_timeout() {
     let (block_meta_tx, _block_meta_rx) = broadcast::channel(100);
 
     // After a fork switch, replay processes blocks for lower slots than the highest one seen.
-    // Each block is new to the blockhash queue, so each one resets the watchdog.
-    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    // Each block is new to the blockhash queue, so each one resets the timer.
+    let gap = BLOCK_IDLE_TIMEOUT - Duration::from_secs(1);
     let mut items = vec![
         (
             Duration::ZERO,
