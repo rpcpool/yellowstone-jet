@@ -10,6 +10,14 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Features
+
+- New `upstream.grpc.block_idle_timeout` setting (default `60s`). See the fix below [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
+
+### Fixes
+
+- Jet now shuts down when the geyser stream sends no new processed block for `upstream.grpc.block_idle_timeout`. Before, `first_shred_received` and `completed` updates kept `slot_idle_timeout` quiet, so an RPC node that stopped replay left Jet running with a frozen blockhash queue. Only the first successful broadcast of a processed block per slot resets the timer, and slots below the highest finalized slot do not count. The default is `60s` because a healthy RPC node can go about 30 seconds without a processed block at an epoch boundary. `slot_idle_timeout` is unchanged [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
+
 ## [19.0.0]
 
 Ships `yellowstone-jet-tpu-client` 0.9.0.
