@@ -16,7 +16,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
-- The geyser watchdog (`upstream.grpc.slot_idle_timeout`) now resets only when a slot sends its first processed block to the blockhash queue. Before, any slot update reset it. An RPC node that stopped replay but still sent `first_shred_received` and `completed` updates kept Jet running with a frozen blockhash queue [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
+- The geyser watchdog (`upstream.grpc.slot_idle_timeout`) resets only on the first successful broadcast of a processed block per slot. It ignores slots below the highest finalized slot. If the RPC node stops replay, `first_shred_received` and `completed` updates alone cannot keep Jet running with a frozen blockhash queue [rpcpool/yellowstone-jet#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
 
 ## [19.0.0]
 

@@ -260,8 +260,8 @@ pub struct ConfigUpstreamGrpc {
     /// Optional token for access to gRPC
     pub x_token: Option<String>,
 
-    /// Shut down if no slot sends its first processed block for this long.
-    /// Pings, repeats and other slot statuses, such as `first_shred_received`, do not count.
+    /// Shut down after this long without a new processed block at or above the highest finalized slot.
+    /// Only the first successful broadcast per slot counts.
     #[serde(
         default = "ConfigUpstreamGrpc::default_slot_idle_timeout",
         with = "humantime_serde"

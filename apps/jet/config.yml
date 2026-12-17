@@ -17,7 +17,7 @@ upstream:
     endpoint: http://127.0.0.1:10000
     # Optional token for access to gRPC
     x_token: null
-    # Shut down if no slot sends its first processed block for this long (default: 10s)
+    # Shut down after this long without a new processed block at or above the highest finalized slot (default: 10s)
     slot_idle_timeout: 10s
   # RPC endpoint
   rpc: http://127.0.0.1:8899

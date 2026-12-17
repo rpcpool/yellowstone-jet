@@ -95,6 +95,12 @@ pub enum GeyserError {
 
 pub type Result<T> = std::result::Result<T, GeyserError>;
 
+#[derive(Default)]
+struct SlotTracker {
+    slots: BTreeMap<Slot, SlotTrackingInfo>,
+    highest_finalized: Slot,
+}
+
 /*
  * SlotTrackingInfo coordinates between slot status updates and block metadata.
  * These can arrive in any order, so we track what we've seen and emit
@@ -118,8 +124,31 @@ impl SlotTrackingInfo {
         self.statuses_seen.contains(&status)
     }
 
-    /// Returns true only the first time a processed block meta is sent for this slot.
-    const fn mark_processed_sent(&mut self) -> bool {
+    /// Broadcasts the metadata and returns true if the send resets the watchdog.
+    fn send_block_meta(
+        &mut self,
+        slot: Slot,
+        commitment: CommitmentLevel,
+        highest_finalized: Slot,
+        block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
+    ) -> bool {
+        let block_meta = BlockMetaWithCommitment {
+            slot,
+            block_height: self.block_height,
+            block_hash: self.block_hash,
+            commitment,
+        };
+        let send_start = Instant::now();
+        if block_meta_tx.send(block_meta).is_err() {
+            metrics::incr_grpc_channel_send_failures("block_meta");
+            return false;
+        }
+        metrics::observe_grpc_channel_send_time("block_meta", send_start.elapsed());
+
+        // Cleanup discards the send history of slots below the highest finalized slot.
+        if commitment != CommitmentLevel::Processed || slot < highest_finalized {
+            return false;
+        }
         !std::mem::replace(&mut self.processed_sent, true)
     }
 }
@@ -296,12 +325,8 @@ impl GeyserSubscriber {
         }
     }
 
-    /*
-     * Core stream processing logic - processes until stream ends.
-     * Shutdown is handled in the outer loop between reconnections.
-     * Returns `SlotIdle` if no slot sends its first processed block to the blockhash queue
-     * within `slot_idle_timeout`. Pings, other slot statuses and repeats do not count.
-     */
+    /// Returns `SlotIdle` if no slot at or above the highest finalized slot broadcasts
+    /// its first processed block within `slot_idle_timeout`.
     pub async fn process_grpc_stream<S>(
         mut stream: S,
         slots_tx: &broadcast::Sender<SlotUpdateWithStatus>,
@@ -312,7 +337,7 @@ impl GeyserSubscriber {
     where
         S: Stream<Item = std::result::Result<SubscribeUpdate, Status>> + Unpin,
     {
-        let mut slot_tracking = BTreeMap::<Slot, SlotTrackingInfo>::new();
+        let mut slot_tracking = SlotTracker::default();
         let slot_idle = time::sleep(slot_idle_timeout);
         tokio::pin!(slot_idle);
 
@@ -354,10 +379,10 @@ impl GeyserSubscriber {
         }
     }
 
-    /// Returns true when the message sends the first processed block of a slot to the blockhash queue.
+    /// Returns true when the message resets the watchdog.
     async fn handle_grpc_message(
         msg: SubscribeUpdate,
-        slot_tracking: &mut BTreeMap<Slot, SlotTrackingInfo>,
+        slot_tracking: &mut SlotTracker,
         slots_tx: &broadcast::Sender<SlotUpdateWithStatus>,
         block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
     ) -> Result<bool> {
@@ -400,7 +425,7 @@ impl GeyserSubscriber {
 
     async fn handle_slot_update(
         slot_update: SubscribeUpdateSlot,
-        slot_tracking: &mut BTreeMap<Slot, SlotTrackingInfo>,
+        slot_tracking: &mut SlotTracker,
         slots_tx: &broadcast::Sender<SlotUpdateWithStatus>,
         block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
     ) -> Result<bool> {
@@ -408,7 +433,7 @@ impl GeyserSubscriber {
         let SubscribeUpdateSlot { slot, status, .. } = slot_update;
         let slot_status = SlotStatus::from(status);
 
-        let entry = slot_tracking.entry(slot).or_default();
+        let entry = slot_tracking.slots.entry(slot).or_default();
         entry.mark_status_seen(slot_status);
 
         // Send slot update immediately
@@ -429,25 +454,12 @@ impl GeyserSubscriber {
         if entry.has_block_meta {
             if let Some(commitment) = slot_status_to_commitment(slot_status) {
                 emissions += 1;
-                if commitment == CommitmentLevel::Processed {
-                    new_processed_block = entry.mark_processed_sent();
-                }
-                let block_meta = BlockMetaWithCommitment {
+                new_processed_block = entry.send_block_meta(
                     slot,
-                    block_height: entry.block_height,
-                    block_hash: entry.block_hash,
                     commitment,
-                };
-
-                let send_start = Instant::now();
-                match block_meta_tx.send(block_meta) {
-                    Ok(_) => {
-                        metrics::observe_grpc_channel_send_time("block_meta", send_start.elapsed());
-                    }
-                    Err(_) => {
-                        metrics::incr_grpc_channel_send_failures("block_meta");
-                    }
-                }
+                    slot_tracking.highest_finalized,
+                    block_meta_tx,
+                );
             }
         }
 
@@ -458,9 +470,10 @@ impl GeyserSubscriber {
 
         // Cleanup on finalized
         if slot_status == SlotStatus::SlotFinalized {
-            let before_size = slot_tracking.len();
-            *slot_tracking = slot_tracking.split_off(&slot);
-            let after_size = slot_tracking.len();
+            slot_tracking.highest_finalized = slot_tracking.highest_finalized.max(slot);
+            let before_size = slot_tracking.slots.len();
+            slot_tracking.slots = slot_tracking.slots.split_off(&slot);
+            let after_size = slot_tracking.slots.len();
 
             debug!(
                 "Cleaned up {} slots on finalized slot {}",
@@ -475,7 +488,7 @@ impl GeyserSubscriber {
 
     async fn handle_block_meta(
         block_meta_update: SubscribeUpdateBlockMeta,
-        slot_tracking: &mut BTreeMap<Slot, SlotTrackingInfo>,
+        slot_tracking: &mut SlotTracker,
         block_meta_tx: &broadcast::Sender<BlockMetaWithCommitment>,
     ) -> Result<bool> {
         let SubscribeUpdateBlockMeta {
@@ -490,7 +503,7 @@ impl GeyserSubscriber {
 
         let block_hash = blockhash.parse()?;
 
-        let entry = slot_tracking.entry(slot).or_default();
+        let entry = slot_tracking.slots.entry(slot).or_default();
         entry.block_height = block_height;
         entry.block_hash = block_hash;
         entry.has_block_meta = true;
@@ -506,28 +519,12 @@ impl GeyserSubscriber {
             if entry.has_seen_status(status) {
                 if let Some(commitment) = slot_status_to_commitment(status) {
                     emissions += 1;
-                    if commitment == CommitmentLevel::Processed {
-                        new_processed_block = entry.mark_processed_sent();
-                    }
-                    let block_meta = BlockMetaWithCommitment {
+                    new_processed_block |= entry.send_block_meta(
                         slot,
-                        block_height,
-                        block_hash,
                         commitment,
-                    };
-
-                    let send_start = Instant::now();
-                    match block_meta_tx.send(block_meta) {
-                        Ok(_) => {
-                            metrics::observe_grpc_channel_send_time(
-                                "block_meta",
-                                send_start.elapsed(),
-                            );
-                        }
-                        Err(_) => {
-                            metrics::incr_grpc_channel_send_failures("block_meta");
-                        }
-                    }
+                        slot_tracking.highest_finalized,
+                        block_meta_tx,
+                    );
                 }
             }
         }
