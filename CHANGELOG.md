@@ -10,9 +10,13 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Breaking
+
+- The default `upstream.grpc.slot_idle_timeout` is now `10s` instead of `5s`, because a healthy RPC node can go 5 to 9 seconds without a processed block, mostly just after it restarts. A config that sets `slot_idle_timeout: 5s`, as the old example `config.yml` did, can shut Jet down on a healthy node. Set it to `10s` or more, or remove the key [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
+
 ### Fixes
 
-- The geyser watchdog (`upstream.grpc.slot_idle_timeout`) now resets only when a processed block for a new highest slot reaches the blockhash queue. Before, any slot update reset it. An RPC node that stopped replay but still sent `first_shred_received` and `completed` updates kept Jet running with a frozen blockhash queue. The default is now `10s` instead of `5s`, because a healthy RPC node can go 5 to 9 seconds without a processed slot, mostly just after it restarts [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
+- The geyser watchdog (`upstream.grpc.slot_idle_timeout`) now resets only when a slot sends its first processed block to the blockhash queue. Before, any slot update reset it. An RPC node that stopped replay but still sent `first_shred_received` and `completed` updates kept Jet running with a frozen blockhash queue [#200](https://github.com/rpcpool/yellowstone-jet/pull/200).
 
 ## [19.0.0]
 

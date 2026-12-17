@@ -486,3 +486,42 @@ async fn test_repeated_processed_slot_does_not_reset_slot_idle_timeout() {
         e => panic!("Expected SlotIdle, got {e:?}"),
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_processed_blocks_below_highest_slot_reset_idle_timeout() {
+    let (slots_tx, _) = broadcast::channel(100);
+    let (block_meta_tx, _) = broadcast::channel(100);
+
+    // After a fork switch, replay processes blocks for lower slots than the highest one seen.
+    // Each block is new to the blockhash queue, so each one resets the watchdog.
+    let gap = SLOT_IDLE_TIMEOUT - Duration::from_secs(1);
+    let mut items = vec![
+        (Duration::ZERO, create_block_meta(100, Some(100))),
+        (
+            Duration::ZERO,
+            create_slot_update(100, SlotStatus::SlotProcessed as i32),
+        ),
+    ];
+    for slot in 1..=3 {
+        items.push((gap, create_block_meta(slot, Some(slot))));
+        items.push((
+            Duration::ZERO,
+            create_slot_update(slot, SlotStatus::SlotProcessed as i32),
+        ));
+    }
+    let stream = timed_stream(items);
+
+    let result = GeyserSubscriber::process_grpc_stream(
+        stream,
+        &slots_tx,
+        &block_meta_tx,
+        SLOT_IDLE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await;
+
+    match result.unwrap_err() {
+        GeyserError::StreamEnded => {}
+        e => panic!("Expected StreamEnded, got {e:?}"),
+    }
+}
