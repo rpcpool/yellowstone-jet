@@ -295,6 +295,7 @@ SETTINGS join_use_nulls = 1;
 
 -- Fires the instant landed_transactions gets a new row (i.e. whenever mv_landed_transactions posts a batch)
 -- Match landed transaction with their on chain position (slot, entry_index, txn_index) in the chain_entry_staging table.
+-- The IN subquery reads only the inserted block, so the join side covers just the slots in that block.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_landed_transaction_entry_pos
 TO landed_transaction_entry_pos
 AS
@@ -304,7 +305,19 @@ SELECT
     es.entry_index AS entry_index,
     lt.txn_index AS txn_index
 FROM landed_transactions AS lt
-ANY INNER JOIN chain_entry_with_txn_count_bounds AS es
+ANY INNER JOIN (
+    SELECT
+        slot,
+        entry_index,
+        sum(executed_transactions_count) OVER (
+            PARTITION BY slot
+            ORDER BY entry_index
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS txn_count_cumu_upper_bound,
+        txn_count_cumu_upper_bound - executed_transactions_count AS txn_count_cumu_lower_bound
+    FROM chain_entry_staging
+    WHERE slot IN (SELECT landed_slot FROM landed_transactions)
+) AS es
 ON lt.landed_slot = es.slot
 AND lt.txn_index < es.txn_count_cumu_upper_bound
 AND lt.txn_index >= es.txn_count_cumu_lower_bound
