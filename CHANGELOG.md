@@ -13,7 +13,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 ### Fixes
 
 - ClickHouse: `mv_landed_transaction_entry_pos` now reads only the slots of the inserted block from `chain_entry_staging`. Before, every insert into `landed_transactions` scanned the whole table. Apply `clickhouse/jet/migrations/0004_bound_entry_pos_join.sql` to an existing database [#202](https://github.com/rpcpool/yellowstone-jet/pull/202).
-- ClickHouse: `mv_landed_transaction_entry_pos` now gives a position to every transaction in an entry, and counts an entry once when `chain_entry_staging` holds it more than once. Existing rows are not corrected. Apply `clickhouse/jet/migrations/0005_entry_pos_join_all.sql` to an existing database.
+- ClickHouse: `mv_landed_transaction_entry_pos` now gives a position to every transaction in an entry, and counts an entry once when `chain_entry_staging` holds it more than once. Existing rows are not corrected. Apply `clickhouse/jet/migrations/0005_entry_pos_join_all.sql` to an existing database [#203](https://github.com/rpcpool/yellowstone-jet/pull/203).
 
 ## [19.0.0]
 
