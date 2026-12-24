@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS txn_trace
 ENGINE = MergeTree
 PARTITION BY toDate(ts)
 ORDER BY (ts, signature)
-TTL ts + INTERVAL 180 DAY;
+TTL ts + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 
 CREATE OR REPLACE VIEW chain_entry_with_txn_count_bounds AS
@@ -90,7 +91,8 @@ CREATE TABLE IF NOT EXISTS landed_transaction_entry_pos (
 ENGINE = ReplacingMergeTree(ts)
 PARTITION BY toDate(ts)
 ORDER BY (slot, entry_index, txn_index)
-TTL ts + INTERVAL 90 DAY;
+TTL ts + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 
 CREATE TABLE IF NOT EXISTS landed_transactions
@@ -115,12 +117,13 @@ CREATE TABLE IF NOT EXISTS landed_transactions
 ENGINE = ReplacingMergeTree(ts)
 PARTITION BY toDate(ts)
 ORDER BY (landed_slot, signature)
-TTL ts + INTERVAL 90 DAY;
+TTL ts + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 -- Slot-latency summary: how many slots after being sent a transaction actually landed.
 -- FINAL is required here, not optional -- landed_transactions is a ReplacingMergeTree, and
 -- without FINAL this would double-count rows that haven't merged away yet. Cheap while this
--- table stays small; re-check the FINAL cost if 90 days' worth of matched transactions ever
+-- table stays small; re-check the FINAL cost if 60 days' worth of matched transactions ever
 -- makes that untrue (see the note in mv_landed_transactions for the general reasoning).
 CREATE VIEW IF NOT EXISTS landed_transaction_slot_latency AS
 SELECT
@@ -141,9 +144,9 @@ CREATE TABLE IF NOT EXISTS landed_transaction_slot_latency_1m
 ENGINE = MergeTree
 PARTITION BY toDate(window_start)
 ORDER BY window_start
--- One row per 1-minute window instead of per transaction, so this stays small -- kept longer
--- than landed_transactions' own 90-day TTL to track latency trends past that point.
-TTL window_start + INTERVAL 180 DAY;
+-- One row per 1-minute window instead of per transaction, so this stays small.
+TTL window_start + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 --
 -- Every minute, summarizes the *previous* (just-completed) 1-minute window of
@@ -419,7 +422,8 @@ CREATE TABLE IF NOT EXISTS chain_entry_txn_bucket_distribution
 ENGINE = ReplacingMergeTree(computed_at)
 PARTITION BY toDate(slot_first_seen_ts)
 ORDER BY (slot, bucket)
-TTL slot_first_seen_ts + INTERVAL 90 DAY;
+TTL slot_first_seen_ts + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 -- Can't be a plain event-driven MV: bucket boundaries need each entry's position relative to
 -- its slot's FINAL entry count, which isn't known until the slot is complete -- a plain MV only
@@ -498,7 +502,8 @@ CREATE TABLE IF NOT EXISTS chain_entry_txn_bucket_density_histogram_1m
 ENGINE = MergeTree
 PARTITION BY toDate(period_start)
 ORDER BY (period_start, bucket, density_bin)
-TTL period_start + INTERVAL 180 DAY;
+TTL period_start + INTERVAL 60 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 -- Same timing/staleness reasoning as mv_chain_entry_txn_bucket_distribution_1m above (2-minute
 -- buffer, plain MergeTree, approximate at the edges).

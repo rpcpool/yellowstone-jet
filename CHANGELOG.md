@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Breaking
+
+- ClickHouse: the durable tables now keep 60 days of data instead of 90 or 180. `clickhouse/jet/migrations/0009_retention_60_days.sql` deletes older rows from an existing database. Skip it to keep them.
+
 ### Fixes
 
 - ClickHouse: `mv_landed_transaction_entry_pos` now reads only the slots of the inserted block from `chain_entry_staging`. Before, every insert into `landed_transactions` scanned the whole table. Apply `clickhouse/jet/migrations/0004_bound_entry_pos_join.sql` to an existing database [#202](https://github.com/rpcpool/yellowstone-jet/pull/202).
