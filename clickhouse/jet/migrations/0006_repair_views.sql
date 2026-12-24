@@ -1,6 +1,6 @@
 --
--- Migration: add the two repair views, skip empty slots in the density histogram, and keep 60 days of data.
--- DESTRUCTIVE: the last section deletes rows older than 60 days. Apply 0004 and 0005 before this file, not after.
+-- Migration: add the two repair views, and skip empty slots in the density histogram.
+-- Apply 0004 and 0005 before this file, not after: they alter the view that this file drops.
 -- Idempotent: if a run stops partway, run the whole file again.
 --
 
@@ -128,23 +128,3 @@ WHERE slot_first_seen_ts >= toStartOfMinute(now()) - INTERVAL 2 MINUTE
   AND slot_first_seen_ts <  toStartOfMinute(now()) - INTERVAL 1 MINUTE
   AND isFinite(bucket_txn_share)
 GROUP BY bucket, density_bin;
-
--- RETENTION: deletes rows older than 60 days from the tables below. The limit was 90 or 180 days before.
--- ttl_only_drop_parts deletes a day of data as whole parts, so a row can stay up to one day longer.
-ALTER TABLE jet.txn_trace MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.txn_trace MODIFY TTL ts + INTERVAL 60 DAY;
-
-ALTER TABLE jet.landed_transaction_entry_pos MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.landed_transaction_entry_pos MODIFY TTL ts + INTERVAL 60 DAY;
-
-ALTER TABLE jet.landed_transactions MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.landed_transactions MODIFY TTL ts + INTERVAL 60 DAY;
-
-ALTER TABLE jet.landed_transaction_slot_latency_1m MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.landed_transaction_slot_latency_1m MODIFY TTL window_start + INTERVAL 60 DAY;
-
-ALTER TABLE jet.chain_entry_txn_bucket_distribution MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.chain_entry_txn_bucket_distribution MODIFY TTL slot_first_seen_ts + INTERVAL 60 DAY;
-
-ALTER TABLE jet.chain_entry_txn_bucket_density_histogram_1m MODIFY SETTING ttl_only_drop_parts = 1;
-ALTER TABLE jet.chain_entry_txn_bucket_density_histogram_1m MODIFY TTL period_start + INTERVAL 60 DAY;
