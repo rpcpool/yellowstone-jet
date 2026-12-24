@@ -293,43 +293,72 @@ WHERE tt.send_at_slot BETWEEN batch_min_slot - 64 AND batch_max_slot
 SETTINGS join_use_nulls = 1;
 
 
--- Fires the instant landed_transactions gets a new row (i.e. whenever mv_landed_transactions posts a batch)
--- Match landed transaction with their on chain position (slot, entry_index, txn_index) in the chain_entry_staging table.
--- The IN subquery reads only the inserted block, so the join side covers just the slots in that block.
--- The GROUP BY keeps one row per entry, because the sink can send a block again after a restart.
-CREATE MATERIALIZED VIEW IF NOT EXISTS mv_landed_transaction_entry_pos
+-- Matches landed transactions with their on chain position (slot, entry_index, txn_index), every minute, for the
+-- newest 4500 slots. Not an insert trigger: a slot's entries can arrive after its transactions, and a trigger
+-- looks only once. Each refresh adds only missing positions, and only from slots whose entries are complete.
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_landed_transaction_entry_pos_1m
+REFRESH EVERY 1 MINUTE
+APPEND
 TO landed_transaction_entry_pos
 AS
+WITH
+    (SELECT landed_slot FROM landed_transactions ORDER BY landed_slot DESC LIMIT 1) - 4500 AS first_slot,
+    missing AS
+    (
+        SELECT signature, landed_slot, txn_index
+        FROM landed_transactions
+        WHERE landed_slot > first_slot
+          AND (landed_slot, txn_index) NOT IN (
+              SELECT slot, txn_index FROM landed_transaction_entry_pos WHERE slot > first_slot
+          )
+        ORDER BY landed_slot DESC
+        LIMIT 1 BY landed_slot, txn_index
+        LIMIT 200000
+    )
 SELECT
     lt.signature AS signature,
     lt.landed_slot AS slot,
     es.entry_index AS entry_index,
     lt.txn_index AS txn_index
-FROM landed_transactions AS lt
-ALL INNER JOIN (
+FROM missing AS lt
+ASOF INNER JOIN
+(
     SELECT
         slot,
         entry_index,
-        sum(txn_count) OVER (
-            PARTITION BY slot
-            ORDER BY entry_index
-            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-        ) AS txn_count_cumu_upper_bound,
-        txn_count_cumu_upper_bound - txn_count AS txn_count_cumu_lower_bound
-    FROM (
+        txn_count_cumu_upper_bound,
+        toUInt64(txn_count_cumu_upper_bound - txn_count) AS txn_count_cumu_lower_bound
+    FROM
+    (
         SELECT
             slot,
             entry_index,
-            max(executed_transactions_count) AS txn_count
-        FROM chain_entry_staging
-        WHERE slot IN (SELECT landed_slot FROM landed_transactions)
-        GROUP BY slot, entry_index
+            txn_count,
+            sum(txn_count) OVER (
+                PARTITION BY slot
+                ORDER BY entry_index
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) AS txn_count_cumu_upper_bound,
+            count() OVER (PARTITION BY slot) AS entries,
+            max(entry_index) OVER (PARTITION BY slot) AS last_entry_index,
+            max(conflict) OVER (PARTITION BY slot) AS slot_conflict
+        FROM
+        (
+            SELECT
+                slot,
+                entry_index,
+                max(executed_transactions_count) AS txn_count,
+                txn_count != min(executed_transactions_count) AS conflict
+            FROM chain_entry_staging
+            WHERE slot > first_slot AND slot IN (SELECT landed_slot FROM missing)
+            GROUP BY slot, entry_index
+        )
     )
+    WHERE entries = last_entry_index + 1 AND NOT slot_conflict AND txn_count > 0
 ) AS es
 ON lt.landed_slot = es.slot
-AND lt.txn_index < es.txn_count_cumu_upper_bound
 AND lt.txn_index >= es.txn_count_cumu_lower_bound
-SETTINGS join_use_nulls = 1;
+WHERE lt.txn_index < es.txn_count_cumu_upper_bound;
 
 
 -- Per-slot histogram of where transactions land: each slot's entries are bucketed into 256
