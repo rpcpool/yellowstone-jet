@@ -10,6 +10,8 @@
 --   clickhouse-client --connection <name> --database jet --multiquery < drop_all.sql
 --
 
+DROP VIEW IF EXISTS mv_landed_transaction_entry_pos_1m;
+DROP VIEW IF EXISTS mv_landed_transactions_1m;
 DROP VIEW IF EXISTS mv_landed_transactions;
 DROP VIEW IF EXISTS mv_populate_sent_pending;
 DROP TABLE IF EXISTS sent_transaction_pending;
