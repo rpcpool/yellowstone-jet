@@ -135,7 +135,8 @@ before this is redeployed.)
   against a real deployment.
 - `clickhouse/jet/permissions.sql` (repo root) -- role/grant DDL for the
   `jet-clickhouse-sink` and `jet` roles.
-- `clickhouse/jet/migrations/` (repo root) -- incremental, idempotent `ALTER`
-  scripts to bring an existing deployment's schema up to date without dropping data.
+- `clickhouse/jet/migrations/` (repo root) -- incremental, idempotent
+  scripts to bring an existing deployment's schema up to date. `0006` also deletes rows older than
+  60 days.
 - `clickhouse/jet/schemas/` (repo root) -- full schema snapshots as of past
   versions, for reference.

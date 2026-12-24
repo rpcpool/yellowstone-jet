@@ -12,15 +12,15 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Breaking
 
-- ClickHouse: the durable tables now keep 60 days of data instead of 90 or 180. `clickhouse/jet/migrations/0009_retention_60_days.sql` deletes older rows from an existing database. Skip it to keep them [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
+- ClickHouse: the durable tables now keep 60 days of data instead of 90 or 180. `clickhouse/jet/migrations/0006_repair_views_and_retention.sql` deletes older rows from an existing database [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
 
 ### Fixes
 
 - ClickHouse: `mv_landed_transaction_entry_pos` now reads only the slots of the inserted block from `chain_entry_staging`. Before, every insert into `landed_transactions` scanned the whole table. Apply `clickhouse/jet/migrations/0004_bound_entry_pos_join.sql` to an existing database [#202](https://github.com/rpcpool/yellowstone-jet/pull/202).
 - ClickHouse: `mv_landed_transaction_entry_pos` now gives a position to every transaction in an entry, and counts an entry once when `chain_entry_staging` holds it more than once. Existing rows are not corrected. Apply `clickhouse/jet/migrations/0005_entry_pos_join_all.sql` to an existing database [#203](https://github.com/rpcpool/yellowstone-jet/pull/203).
-- ClickHouse: `mv_landed_transaction_entry_pos_1m`, refreshed every minute, replaces the insert-triggered `mv_landed_transaction_entry_pos`. The trigger lost positions when the entries of a slot arrived after its transactions, or on another replica. Apply `clickhouse/jet/migrations/0006_refresh_entry_pos.sql` to an existing database, after 0004 and 0005 [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
-- ClickHouse: new view `mv_landed_transactions_1m` adds, every minute, the landings that `mv_landed_transactions` missed because the sent row arrived late or was on another replica. It records landings up to 150 slots after the send. Apply `clickhouse/jet/migrations/0007_repair_landed_transactions.sql` to an existing database [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
-- ClickHouse: `mv_chain_entry_txn_bucket_density_histogram_1m` leaves out slots without transactions. Their share is NaN, which has no density bin. Apply `clickhouse/jet/migrations/0008_histogram_skip_empty_slots.sql` to an existing database [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
+- ClickHouse: `mv_landed_transaction_entry_pos_1m`, refreshed every minute, replaces the insert-triggered `mv_landed_transaction_entry_pos`. The trigger lost positions when the entries of a slot arrived after its transactions, or on another replica. Apply `clickhouse/jet/migrations/0006_repair_views_and_retention.sql` to an existing database, after 0004 and 0005 [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
+- ClickHouse: new view `mv_landed_transactions_1m` adds, every minute, the landings that `mv_landed_transactions` missed because the sent row arrived late or was on another replica. It records landings up to 150 slots after the send. Apply `clickhouse/jet/migrations/0006_repair_views_and_retention.sql` to an existing database [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
+- ClickHouse: `mv_chain_entry_txn_bucket_density_histogram_1m` leaves out slots without transactions. Their share is NaN, which has no density bin. Apply `clickhouse/jet/migrations/0006_repair_views_and_retention.sql` to an existing database [#204](https://github.com/rpcpool/yellowstone-jet/pull/204).
 
 ## [19.0.0]
 
