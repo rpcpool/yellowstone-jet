@@ -47,8 +47,7 @@ stream.
                                           ┌─────────────────────┴─────────────────────┐
                                           │ landed_transaction_slot_latency (snapshot)  │
                                           │ landed_transaction_slot_latency_1m (history,│
-                                          │   REFRESH EVERY 1 MINUTE -- the one thing   │
-                                          │   in this pipeline still on a schedule)     │
+                                          │   REFRESH EVERY 1 MINUTE)                   │
                                           └──────────────────────────────────────────────┘
 
  External cron, via clickhouse-purge-runner (bin, this crate) -- bounds table SIZE, not
@@ -75,11 +74,10 @@ to `clickhouse-sink.rs` being down for hours: backlog data arriving late carries
 values, so the bound stays anchored to that same old era, matching wherever the corresponding
 `sent_transaction_pending` rows still are (they're never purged for being merely "old").
 
-**Known gap:** `mv_landed_transactions` only fires on `chain_transaction_staging` inserts, not on
-`sent_transaction_pending` inserts. A transaction landing fast enough to beat its own sent-side
-capture would arrive here before `sent_transaction_pending` has the matching row yet, with no
-retry. Add the symmetric direction (trigger on `sent_transaction_pending`, look up
-`chain_transaction_staging`) if this race turns out to matter in practice.
+**Repair:** `mv_landed_transactions` fires once per inserted chain batch. It misses a transaction whose
+sent-side row arrives later, or is not on the same replica yet. `mv_landed_transactions_1m` refreshes
+every minute and adds those landings for the newest 2700 slots, up to 150 slots after the send. A purge
+of `chain_transaction_staging` must keep these slots.
 
 **Operational consequence worth knowing:** a plain materialized view runs under the privileges of
 whoever performed the triggering insert, not some separate scheduled-refresh identity. Every

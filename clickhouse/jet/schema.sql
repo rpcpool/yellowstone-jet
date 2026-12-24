@@ -110,9 +110,8 @@ CREATE TABLE IF NOT EXISTS landed_transactions
     INDEX bf_signature signature TYPE bloom_filter(0.01) GRANULARITY 64
 )
 -- Dedups by (landed_slot, signature) during background merges, keeping the row with the
--- latest `ts`. Not load-bearing for mv_landed_transactions' correctness (each chain row is
--- only ever considered once, on insert), but harmless insurance against ever recapturing the
--- same signature twice (e.g. a future symmetric MV -- see the note on mv_landed_transactions).
+-- latest `ts`. mv_landed_transactions and mv_landed_transactions_1m can both write the same
+-- landing when replication is slow, so read this table with FINAL.
 ENGINE = ReplacingMergeTree(ts)
 PARTITION BY toDate(ts)
 ORDER BY (landed_slot, signature)
@@ -261,13 +260,8 @@ WHERE
 -- wherever the corresponding sent_transaction_pending rows still are (they're never purged for
 -- being merely "old" -- see purge_sent_transaction_pending.sql).
 --
--- Known gap: this only fires on chain_transaction_staging inserts, not on
--- sent_transaction_pending inserts. A transaction that lands fast enough to beat its own
--- sent-side capture (now near-instant, since mv_populate_sent_pending is event-driven too, but
--- not provably zero-latency) would arrive here before sent_transaction_pending has the
--- matching row yet, and there's no retry -- this MV only ever gets one shot per chain row. The
--- symmetric MV (trigger on sent_transaction_pending, look up chain_transaction_staging) would
--- close that gap; add it if this race turns out to matter in practice.
+-- This view gets one shot per chain row. It misses a transaction whose sent row arrives after the chain row, or
+-- is not on this replica yet. mv_landed_transactions_1m below adds those.
 --
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_landed_transactions
 TO landed_transactions
@@ -291,6 +285,53 @@ FROM chain_transaction_staging AS lt
 ANY INNER JOIN sent_transaction_pending AS tt ON tt.signature = lt.signature
 WHERE tt.send_at_slot BETWEEN batch_min_slot - 64 AND batch_max_slot
 SETTINGS join_use_nulls = 1;
+
+-- Every minute, adds the landings of the newest 2700 slots that mv_landed_transactions missed, up to 150 slots after
+-- the send. The ORDER BY picks the sent row that mv_landed_transactions picks: the last one written before the landing.
+-- An added row has the `ts` of the refresh, so landed_transaction_slot_latency_1m counts it in that minute.
+-- A purge of chain_transaction_staging must keep these slots.
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_landed_transactions_1m
+REFRESH EVERY 1 MINUTE
+APPEND
+TO landed_transactions
+AS
+WITH
+    150 AS max_slots_to_land,
+    (SELECT slot FROM chain_transaction_staging ORDER BY slot DESC LIMIT 1) - 2700 AS first_slot
+SELECT
+    lt.signature AS signature,
+    lt.failed AS failed,
+    lt.txn_index AS txn_index,
+    tt.remote_peer_identity AS trace_remote_peer_identity,
+    tt.remote_peer_addr AS trace_remote_peer_addr,
+    tt.x_request_id AS trace_x_request_id,
+    tt.x_subscription_id AS trace_x_subscription_id,
+    tt.signer AS trace_signer,
+    assumeNotNull(tt.send_at_slot) AS send_at_slot,
+    lt.slot AS landed_slot,
+    tt.ts AS trace_inserted_at
+FROM txn_trace AS tt
+ALL INNER JOIN
+(
+    SELECT signature, slot, txn_index, failed, ts
+    FROM chain_transaction_staging
+    WHERE slot > first_slot
+      AND ts < now() - INTERVAL 1 MINUTE
+      AND cityHash64(signature) IN (
+          SELECT cityHash64(signature) FROM txn_trace
+          WHERE ts > now() - INTERVAL 30 MINUTE AND state = 'sent'
+      )
+      AND (slot, signature) NOT IN (
+          SELECT landed_slot, signature FROM landed_transactions WHERE landed_slot > first_slot
+      )
+    ORDER BY slot
+    LIMIT 100000
+) AS lt ON tt.signature = lt.signature
+WHERE tt.ts > now() - INTERVAL 30 MINUTE
+  AND tt.state = 'sent'
+  AND tt.send_at_slot BETWEEN lt.slot - max_slots_to_land AND lt.slot
+ORDER BY tt.ts <= lt.ts DESC, tt.ts DESC, tt._block_number DESC, tt._part_offset DESC
+LIMIT 1 BY lt.slot, lt.signature;
 
 
 -- Matches landed transactions with their on chain position (slot, entry_index, txn_index), every minute, for the
