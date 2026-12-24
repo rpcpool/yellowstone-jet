@@ -502,6 +502,7 @@ TTL period_start + INTERVAL 180 DAY;
 
 -- Same timing/staleness reasoning as mv_chain_entry_txn_bucket_distribution_1m above (2-minute
 -- buffer, plain MergeTree, approximate at the edges).
+-- A slot without transactions has a share of 0/0 (NaN), so it is left out.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_chain_entry_txn_bucket_density_histogram_1m
 REFRESH EVERY 1 MINUTE
 APPEND
@@ -515,4 +516,5 @@ SELECT
 FROM chain_entry_txn_bucket_distribution FINAL
 WHERE slot_first_seen_ts >= toStartOfMinute(now()) - INTERVAL 2 MINUTE
   AND slot_first_seen_ts <  toStartOfMinute(now()) - INTERVAL 1 MINUTE
+  AND isFinite(bucket_txn_share)
 GROUP BY bucket, density_bin;

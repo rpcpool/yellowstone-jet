@@ -16,6 +16,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 - ClickHouse: `mv_landed_transaction_entry_pos` now gives a position to every transaction in an entry, and counts an entry once when `chain_entry_staging` holds it more than once. Existing rows are not corrected. Apply `clickhouse/jet/migrations/0005_entry_pos_join_all.sql` to an existing database [#203](https://github.com/rpcpool/yellowstone-jet/pull/203).
 - ClickHouse: `mv_landed_transaction_entry_pos_1m`, refreshed every minute, replaces the insert-triggered `mv_landed_transaction_entry_pos`. The trigger lost positions when the entries of a slot arrived after its transactions, or on another replica. Apply `clickhouse/jet/migrations/0006_refresh_entry_pos.sql` to an existing database, after 0004 and 0005.
 - ClickHouse: new view `mv_landed_transactions_1m` adds, every minute, the landings that `mv_landed_transactions` missed because the sent row arrived late or was on another replica. It records landings up to 150 slots after the send. Apply `clickhouse/jet/migrations/0007_repair_landed_transactions.sql` to an existing database.
+- ClickHouse: `mv_chain_entry_txn_bucket_density_histogram_1m` leaves out slots without transactions. Their share is NaN, which has no density bin. Apply `clickhouse/jet/migrations/0008_histogram_skip_empty_slots.sql` to an existing database.
 
 ## [19.0.0]
 
